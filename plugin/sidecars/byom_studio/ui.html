@@ -1268,6 +1268,34 @@
     padding-top: 4px;
   }
 
+  /* Custom confirmation dialog (window.confirm is blocked in sandboxed sidecar iframes) */
+  .confirm-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 900;
+    background: rgba(0, 0, 0, 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .confirm-backdrop.hidden { display: none; }
+  .confirm-dialog {
+    width: 100%;
+    max-width: 360px;
+    background: var(--by-card);
+    border: 1px solid var(--by-border);
+    border-radius: var(--r-lg);
+    padding: 16px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .confirm-title { font-size: var(--text-md, 14px); font-weight: 600; color: var(--by-fg); }
+  .confirm-msg { font-size: var(--text-sm); color: var(--by-fg-muted); line-height: 1.45; word-break: break-word; }
+  .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { transition: none !important; animation: none !important; }
   }
@@ -1670,6 +1698,17 @@
 
 <div class="toasts" id="toasts" role="status" aria-live="polite" aria-atomic="false"></div>
 
+<div class="confirm-backdrop hidden" id="confirm-backdrop" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-msg">
+  <div class="confirm-dialog">
+    <div class="confirm-title" id="confirm-title"></div>
+    <div class="confirm-msg" id="confirm-msg"></div>
+    <div class="confirm-actions">
+      <button type="button" class="btn btn-sm" id="confirm-cancel">Cancel</button>
+      <button type="button" class="btn btn-danger btn-sm" id="confirm-ok">Remove</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const THEME_KEY = 'agy-byom-sidecar-theme';
 
@@ -1801,6 +1840,43 @@ function toast(msg, kind = 'ok') {
   el.textContent = msg;
   $('#toasts').appendChild(el);
   setTimeout(() => el.remove(), 4200);
+}
+
+let _confirmResolver = null;
+function confirmAction(message, { title = 'Confirm', confirmLabel = 'Remove' } = {}) {
+  const backdrop = $('#confirm-backdrop');
+  if (!backdrop) return Promise.resolve(false);
+  if (_confirmResolver) {
+    _confirmResolver(false);
+    _confirmResolver = null;
+  }
+  $('#confirm-title').textContent = title;
+  $('#confirm-msg').textContent = message;
+  const okBtn = $('#confirm-ok');
+  const cancelBtn = $('#confirm-cancel');
+  okBtn.textContent = confirmLabel;
+  backdrop.classList.remove('hidden');
+  return new Promise((resolve) => {
+    const finish = (val) => {
+      if (_confirmResolver !== finish) return;
+      _confirmResolver = null;
+      backdrop.classList.add('hidden');
+      document.removeEventListener('keydown', onKey);
+      backdrop.onclick = null;
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      resolve(val);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+    };
+    _confirmResolver = finish;
+    okBtn.onclick = () => finish(true);
+    cancelBtn.onclick = () => finish(false);
+    backdrop.onclick = (e) => { if (e.target === backdrop) finish(false); };
+    document.addEventListener('keydown', onKey);
+    okBtn.focus();
+  });
 }
 
 function extractSettingsChanged(res) {
@@ -3237,15 +3313,21 @@ function bindProviderEvents() {
         renderProviders();
         renderModelCatalog();
       };
-      item.querySelector('.m-del').onclick = () => {
+      item.querySelector('.m-del').onclick = async () => {
         const p = getP();
         const m = p && p.models[mi];
-        if (m && !window.confirm('Remove model “' + m.id + '” from ' + (p.name || p.id) + '? This draft will take effect after Save & Apply.')) return;
-        if (m) {
-          delete state.openModel[p.id + '::' + m.id];
-          delete state.modelTest[p.id + '::' + m.id];
-        }
-        p.models.splice(mi, 1);
+        if (!m) return;
+        const ok = await confirmAction(
+          'Remove model “' + m.id + '” from ' + (p.name || p.id) + '? This draft will take effect after Save & Apply.',
+          { title: 'Remove model', confirmLabel: 'Remove' }
+        );
+        if (!ok) return;
+        const curP = getP();
+        const idx = curP && curP.models ? curP.models.findIndex((x) => x.id === m.id) : -1;
+        if (idx < 0) return;
+        delete state.openModel[curP.id + '::' + m.id];
+        delete state.modelTest[curP.id + '::' + m.id];
+        curP.models.splice(idx, 1);
         markDirty(true);
         renderProviders();
         renderRoutingForm();
@@ -3271,13 +3353,20 @@ function bindProviderEvents() {
       syncProvBody(false);
       fetchModelsForProvider(pi, e.currentTarget);
     };
-    card.querySelector('.p-del').onclick = () => {
+    card.querySelector('.p-del').onclick = async () => {
       const p = getP();
-      if (!window.confirm('Delete provider “' + (p.name || p.id) + '” and its ' + (p.models || []).length + ' model(s)? This draft will take effect after Save & Apply.')) return;
+      if (!p) return;
+      const ok = await confirmAction(
+        'Delete provider “' + (p.name || p.id) + '” and its ' + (p.models || []).length + ' model(s)? This draft will take effect after Save & Apply.',
+        { title: 'Delete provider', confirmLabel: 'Delete' }
+      );
+      if (!ok) return;
+      const idx = (state.config?.providers || []).findIndex((x) => x.id === p.id);
+      if (idx < 0) return;
       delete state.openSettings[p.id];
       delete state.openProvAdvanced[p.id];
       delete state.discovered[p.id];
-      state.config.providers.splice(pi, 1);
+      state.config.providers.splice(idx, 1);
       markDirty(true);
       renderProviders();
       renderRoutingForm();
@@ -3778,7 +3867,11 @@ function renderChatGPTAccounts() {
   el.querySelectorAll('.cgpt-del').forEach((b) => {
     b.onclick = async () => {
       const account = list.find((a) => a.id === b.dataset.id);
-      if (!window.confirm('Sign out and remove ChatGPT account “' + (account?.email || account?.name || b.dataset.id) + '”? This takes effect immediately.')) return;
+      const ok = await confirmAction(
+        'Sign out and remove ChatGPT account “' + (account?.email || account?.name || b.dataset.id) + '”? This takes effect immediately.',
+        { title: 'Sign out account', confirmLabel: 'Sign out' }
+      );
+      if (!ok) return;
       try {
         await api('/api/chatgpt/remove', 'POST', { accountId: b.dataset.id });
         toast('Removed ChatGPT account.');

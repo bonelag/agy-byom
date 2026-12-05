@@ -232,3 +232,34 @@ func TestFishHookMatchesAntigravityIDE(t *testing.T) {
 		t.Errorf("fish hook injected for VS Code: %s", out)
 	}
 }
+
+func TestWindowsLauncherAutoStartsGatewayAndFailsSafe(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows launcher test only")
+	}
+	_, cfg := isolateSyncEnv(t)
+	cfg.Server.Port = 24189
+	st, err := InstallDesktopHook(cfg)
+	if err != nil {
+		t.Fatalf("InstallDesktopHook: %v", err)
+	}
+	raw, err := os.ReadFile(st.EnvFile)
+	if err != nil {
+		t.Fatalf("read launcher: %v", err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "\r\n") {
+		t.Error("launcher should use CRLF line endings for cmd.exe labels")
+	}
+	for _, want := range []string{
+		`set "BYOM_BASE=http://127.0.0.1:24189"`,
+		`curl.exe -fsS --max-time 1 "%BYOM_BASE%/healthz"`,
+		`start "" wscript.exe "%BYOM_VBS%"`,
+		`if defined BYOM_UP (`,
+		`set "CLOUD_CODE_URL=%BYOM_BASE%"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("launcher missing %q", want)
+		}
+	}
+}

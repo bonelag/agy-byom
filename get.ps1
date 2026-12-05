@@ -119,11 +119,52 @@ Write-Host "==> Installing BYOM Studio plugin..."
 & $BinPath install-plugin
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+# Create Desktop and Start Menu shortcuts launching Antigravity through the BYOM gateway
+$Launcher = Join-Path $env:APPDATA "agy-byom\launch-antigravity.cmd"
+if (Test-Path -LiteralPath $Launcher -PathType Leaf) {
+    $AgyExe = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Antigravity\Antigravity.exe"),
+        (Join-Path $env:LOCALAPPDATA "Antigravity\Antigravity.exe"),
+        (Join-Path $env:ProgramFiles "Antigravity\Antigravity.exe")
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+
+    try {
+        $Wsh = New-Object -ComObject WScript.Shell
+        $AgyArgs = ""
+        $ExistingAgyLnk = @(
+            (Join-Path ([Environment]::GetFolderPath("Desktop")) "Antigravity.lnk"),
+            (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Antigravity.lnk")
+        ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if ($ExistingAgyLnk) {
+            try { $AgyArgs = $Wsh.CreateShortcut($ExistingAgyLnk).Arguments } catch {}
+        }
+        $ShortcutPaths = @(
+            (Join-Path ([Environment]::GetFolderPath("Desktop")) "Antigravity (BYOM).lnk"),
+            (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Antigravity (BYOM).lnk")
+        )
+        foreach ($ShortcutPath in $ShortcutPaths) {
+            $Dir = Split-Path -Parent $ShortcutPath
+            if (-not (Test-Path -LiteralPath $Dir)) { continue }
+            $Sc = $Wsh.CreateShortcut($ShortcutPath)
+            $Sc.TargetPath = $Launcher
+            if ($AgyArgs) { $Sc.Arguments = $AgyArgs }
+            $Sc.WorkingDirectory = Split-Path -Parent $Launcher
+            $Sc.Description = "Launch Antigravity routed through agy-byom gateway"
+            $Sc.WindowStyle = 7
+            if ($AgyExe) { $Sc.IconLocation = "$AgyExe,0" }
+            $Sc.Save()
+        }
+        Write-Host "Created Antigravity (BYOM) shortcuts (Desktop & Start Menu)"
+    } catch {
+        Write-Warning "Could not create Antigravity (BYOM) shortcut: $_"
+    }
+}
+
 Write-Host "==> Running diagnostics..."
 & $BinPath doctor
 
 Write-Host ""
 Write-Host "Ready!"
-Write-Host "  1. Open Antigravity (App 2.0 or IDE) -> BYOM Studio sidecar"
-Write-Host "  2. Pick a provider preset, click Detect Local (Ollama/LM Studio), or Sign in with ChatGPT."
-Write-Host "  3. Save & Apply and restart Antigravity once - your models appear in the picker, Orchestrator, and Executor."
+Write-Host "  1. Close Antigravity and relaunch via the 'Antigravity (BYOM)' shortcut on Desktop or Start Menu"
+Write-Host "  2. Open Antigravity -> BYOM Studio sidecar and pick a provider preset, Detect Local, or Sign in with ChatGPT."
+Write-Host "  3. Save & Apply - your models appear in the picker, Orchestrator, and Executor."

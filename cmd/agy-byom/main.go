@@ -543,9 +543,6 @@ func cmdInstallPlugin(args []string) error {
 	}
 
 	if useEmbedded {
-		if err := os.RemoveAll(dstDir); err != nil {
-			return err
-		}
 		if err := extractEmbeddedPlugin(dstDir); err != nil {
 			return err
 		}
@@ -561,9 +558,6 @@ func cmdInstallPlugin(args []string) error {
 		if absSrc == absDst {
 			fmt.Printf("✓ Antigravity plugin already in place at:\n  %s\n", absDst)
 			return nil
-		}
-		if err := os.RemoveAll(dstDir); err != nil {
-			return err
 		}
 		if err := copyDir(src, dstDir); err != nil {
 			return err
@@ -635,13 +629,17 @@ func patchInstalledPluginBinaryPaths(dstDir string) {
 }
 
 func copyDir(src, dst string) error {
-	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+	keep := make(map[string]bool)
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		rel, err := filepath.Rel(src, path)
 		if err != nil {
 			return err
+		}
+		if rel != "." {
+			keep[rel] = true
 		}
 		target := filepath.Join(dst, rel)
 		if d.IsDir() {
@@ -653,19 +651,29 @@ func copyDir(src, dst string) error {
 		}
 		return os.WriteFile(target, data, 0o644)
 	})
+	if err != nil {
+		return err
+	}
+	pruneStalePluginFiles(dst, keep)
+	return nil
 }
 
 // extractEmbeddedPlugin writes the plugin copy embedded in this binary
-// (internal/plugin/dist) to dstDir, so release-binary users get the full
-// BYOM Studio plugin without cloning the repository.
+// (internal/plugin/dist) to dstDir in-place, so release-binary users get the
+// full BYOM Studio plugin even when Antigravity holds open directory handles
+// on Windows.
 func extractEmbeddedPlugin(dstDir string) error {
-	return fs.WalkDir(byomplugin.Assets, "dist", func(path string, d fs.DirEntry, err error) error {
+	keep := make(map[string]bool)
+	err := fs.WalkDir(byomplugin.Assets, "dist", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel("dist", path)
+		rel, err := filepath.Rel("dist", filepath.FromSlash(path))
 		if err != nil {
 			return err
+		}
+		if rel != "." {
+			keep[rel] = true
 		}
 		target := filepath.Join(dstDir, rel)
 		if d.IsDir() {
@@ -677,6 +685,36 @@ func extractEmbeddedPlugin(dstDir string) error {
 		}
 		return os.WriteFile(target, data, 0o644)
 	})
+	if err != nil {
+		return err
+	}
+	pruneStalePluginFiles(dstDir, keep)
+	return nil
+}
+
+func pruneStalePluginFiles(dstDir string, keep map[string]bool) {
+	var staleDirs []string
+	_ = filepath.WalkDir(dstDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		rel, err := filepath.Rel(dstDir, path)
+		if err != nil || rel == "." {
+			return nil
+		}
+		if keep[rel] {
+			return nil
+		}
+		if d.IsDir() {
+			staleDirs = append(staleDirs, path)
+			return nil
+		}
+		_ = os.Remove(path)
+		return nil
+	})
+	for i := len(staleDirs) - 1; i >= 0; i-- {
+		_ = os.Remove(staleDirs[i])
+	}
 }
 
 func cmdMCP(args []string) error {

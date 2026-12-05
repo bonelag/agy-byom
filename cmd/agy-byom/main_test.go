@@ -193,6 +193,60 @@ func TestSyncAntigravityRemoveDoesNotPersistUnlockFlag(t *testing.T) {
 	}
 }
 
+func TestInstallPluginSyncsInPlaceAndPrunesStaleFiles(t *testing.T) {
+	home := t.TempDir()
+	isolateSyncCommandEnvironment(t, home)
+
+	srcDir := filepath.Join(t.TempDir(), "plugin-src")
+	if err := os.MkdirAll(filepath.Join(srcDir, "sidecars", "byom_studio"), 0o755); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "plugin.json"), []byte(`{"name":"agy-byom"}`), 0o644); err != nil {
+		t.Fatalf("write plugin.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sidecars", "byom_studio", "main.mjs"), []byte("console.log('v2');\n"), 0o644); err != nil {
+		t.Fatalf("write main.mjs: %v", err)
+	}
+
+	dstDir := filepath.Join(home, ".gemini", "config", "plugins", "agy-byom")
+	if err := os.MkdirAll(filepath.Join(dstDir, "sidecars", "byom_studio"), 0o755); err != nil {
+		t.Fatalf("mkdir dst: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dstDir, "stale-dir"), 0o755); err != nil {
+		t.Fatalf("mkdir stale-dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dstDir, "hooks.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatalf("write stale hooks.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dstDir, "stale-dir", "old.txt"), []byte("old"), 0o644); err != nil {
+		t.Fatalf("write stale file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dstDir, "sidecars", "byom_studio", "main.mjs"), []byte("old"), 0o644); err != nil {
+		t.Fatalf("write old main.mjs: %v", err)
+	}
+
+	_, _ = captureSyncCommandOutput(t, func() error {
+		return cmdInstallPlugin([]string{"--source", srcDir})
+	})
+
+	got, err := os.ReadFile(filepath.Join(dstDir, "sidecars", "byom_studio", "main.mjs"))
+	if err != nil {
+		t.Fatalf("read installed main.mjs: %v", err)
+	}
+	if string(got) != "console.log('v2');\n" {
+		t.Fatalf("main.mjs = %q, want updated content", string(got))
+	}
+	for _, stale := range []string{
+		filepath.Join(dstDir, "hooks.json"),
+		filepath.Join(dstDir, "stale-dir", "old.txt"),
+		filepath.Join(dstDir, "stale-dir"),
+	} {
+		if _, err := os.Stat(stale); !os.IsNotExist(err) {
+			t.Errorf("expected stale path %s to be pruned", stale)
+		}
+	}
+}
+
 func configForSyncCommand(t *testing.T, endpoint string) (string, config.Config) {
 	t.Helper()
 	dir := t.TempDir()
