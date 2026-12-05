@@ -47,18 +47,24 @@ try {
         Write-Warning "The downloaded binary will be installed WITHOUT integrity checks."
     } else {
         try {
-            $Sums = (Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -UseBasicParsing).Content
+            $SumsResp = Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -UseBasicParsing
         } catch {
             throw "Could not download $BaseUrl/SHA256SUMS.txt - refusing to install an unverified binary. Set `$env:AGY_BYOM_SKIP_CHECKSUM = '1' to skip verification (not recommended). Original error: $_"
         }
+        # GitHub Releases serves .txt assets as application/octet-stream, so
+        # Invoke-WebRequest returns Content as byte[] instead of string.
+        $Sums = if ($SumsResp.Content -is [byte[]]) {
+            [System.Text.Encoding]::UTF8.GetString($SumsResp.Content)
+        } else {
+            [string]$SumsResp.Content
+        }
+        $Sums = $Sums.TrimStart([char]0xFEFF)
         # Match the exact asset name in field 2 (same semantics as get.sh).
-        $Line = ($Sums -split "`n") |
+        $Line = ($Sums -split "\r?\n") |
             ForEach-Object { $_.Trim() } |
             Where-Object {
                 $Fields = $_ -split "\s+", 2
-                if ($Fields.Count -lt 2) { return $false }
-                $Name = $Fields[1].TrimStart("*").Trim()
-                ($Name -eq $Asset) -or ($Name -eq "*$Asset")
+                ($Fields.Count -ge 2) -and ($Fields[1].TrimStart("*").Trim() -eq $Asset)
             } | Select-Object -First 1
         if (-not $Line) {
             throw "No checksum entry for $Asset in SHA256SUMS.txt - refusing to install an unverified binary. Set `$env:AGY_BYOM_SKIP_CHECKSUM = '1' to skip verification (not recommended)."
