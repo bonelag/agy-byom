@@ -29,56 +29,78 @@ $Asset = "agy-byom-windows-$Arch.exe"
 
 Write-Host "==> Installing agy-byom ($Tag, windows/$Arch)..."
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-$Tmp = Join-Path $env:TEMP "agy-byom-download.exe"
-
-try {
-    Invoke-WebRequest -Uri "$BaseUrl/$Asset" -OutFile $Tmp -UseBasicParsing
-} catch {
-    Remove-Item -Force $Tmp -ErrorAction SilentlyContinue
-    throw "Could not download $Asset. If no release exists yet, clone the repo and run install.ps1 (requires Go 1.26+). Original error: $_"
-}
 
 # Verify SHA-256 checksum. Fail closed: a missing/unreadable SHA256SUMS.txt or
 # a missing entry for this asset aborts the install, unless the user explicitly
 # opts out with $env:AGY_BYOM_SKIP_CHECKSUM = "1".
-try {
-    if ($env:AGY_BYOM_SKIP_CHECKSUM -eq "1") {
-        Write-Warning "AGY_BYOM_SKIP_CHECKSUM=1 - skipping SHA-256 verification."
-        Write-Warning "The downloaded binary will be installed WITHOUT integrity checks."
-    } else {
-        try {
-            $SumsResp = Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -UseBasicParsing
-        } catch {
-            throw "Could not download $BaseUrl/SHA256SUMS.txt - refusing to install an unverified binary. Set `$env:AGY_BYOM_SKIP_CHECKSUM = '1' to skip verification (not recommended). Original error: $_"
-        }
-        # GitHub Releases serves .txt assets as application/octet-stream, so
-        # Invoke-WebRequest returns Content as byte[] instead of string.
-        $Sums = if ($SumsResp.Content -is [byte[]]) {
-            [System.Text.Encoding]::UTF8.GetString($SumsResp.Content)
-        } else {
-            [string]$SumsResp.Content
-        }
-        $Sums = $Sums.TrimStart([char]0xFEFF)
-        # Match the exact asset name in field 2 (same semantics as get.sh).
-        $Line = ($Sums -split "\r?\n") |
-            ForEach-Object { $_.Trim() } |
-            Where-Object {
-                $Fields = $_ -split "\s+", 2
-                ($Fields.Count -ge 2) -and ($Fields[1].TrimStart("*").Trim() -eq $Asset)
-            } | Select-Object -First 1
-        if (-not $Line) {
-            throw "No checksum entry for $Asset in SHA256SUMS.txt - refusing to install an unverified binary. Set `$env:AGY_BYOM_SKIP_CHECKSUM = '1' to skip verification (not recommended)."
-        }
-        $Expected = ($Line -split "\s+")[0].Trim().ToLower()
-        $Actual = (Get-FileHash $Tmp -Algorithm SHA256).Hash.ToLower()
-        if ($Actual -ne $Expected) { throw "Checksum mismatch for $Asset - aborting." }
-        Write-Host "Checksum verified"
+$Expected = $null
+$SkipDownload = $false
+if ($env:AGY_BYOM_SKIP_CHECKSUM -eq "1") {
+    Write-Warning "AGY_BYOM_SKIP_CHECKSUM=1 - skipping SHA-256 verification."
+    Write-Warning "The downloaded binary will be installed WITHOUT integrity checks."
+} else {
+    try {
+        $SumsResp = Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -UseBasicParsing
+    } catch {
+        throw "Could not download $BaseUrl/SHA256SUMS.txt - refusing to install an unverified binary. Set `$env:AGY_BYOM_SKIP_CHECKSUM = '1' to skip verification (not recommended). Original error: $_"
     }
-    Move-Item -Force $Tmp $BinPath
-    Write-Host "Downloaded release binary: $BinPath"
-} catch {
-    Remove-Item -Force $Tmp -ErrorAction SilentlyContinue
-    throw
+    # GitHub Releases serves .txt assets as application/octet-stream, so
+    # Invoke-WebRequest returns Content as byte[] instead of string.
+    $Sums = if ($SumsResp.Content -is [byte[]]) {
+        [System.Text.Encoding]::UTF8.GetString($SumsResp.Content)
+    } else {
+        [string]$SumsResp.Content
+    }
+    $Sums = $Sums.TrimStart([char]0xFEFF)
+    # Match the exact asset name in field 2 (same semantics as get.sh).
+    $Line = ($Sums -split "\r?\n") |
+        ForEach-Object { $_.Trim() } |
+        Where-Object {
+            $Fields = $_ -split "\s+", 2
+            ($Fields.Count -ge 2) -and ($Fields[1].TrimStart("*").Trim() -eq $Asset)
+        } | Select-Object -First 1
+    if (-not $Line) {
+        throw "No checksum entry for $Asset in SHA256SUMS.txt - refusing to install an unverified binary. Set `$env:AGY_BYOM_SKIP_CHECKSUM = '1' to skip verification (not recommended)."
+    }
+    $Expected = ($Line -split "\s+")[0].Trim().ToLower()
+
+    if (Test-Path -LiteralPath $BinPath -PathType Leaf) {
+        $Existing = (Get-FileHash -LiteralPath $BinPath -Algorithm SHA256).Hash.ToLower()
+        if ($Existing -eq $Expected) {
+            Write-Host "Already up to date (checksum verified): $BinPath"
+            $SkipDownload = $true
+        }
+    }
+}
+
+if (-not $SkipDownload) {
+    $Tmp = Join-Path $BinDir "agy-byom.exe.tmp"
+    try {
+        try {
+            Invoke-WebRequest -Uri "$BaseUrl/$Asset" -OutFile $Tmp -UseBasicParsing
+        } catch {
+            throw "Could not download $Asset. If no release exists yet, clone the repo and run install.ps1 (requires Go 1.26+). Original error: $_"
+        }
+        if ($null -ne $Expected) {
+            $Actual = (Get-FileHash -LiteralPath $Tmp -Algorithm SHA256).Hash.ToLower()
+            if ($Actual -ne $Expected) { throw "Checksum mismatch for $Asset - aborting." }
+            Write-Host "Checksum verified"
+        }
+        # Stop any running agy-byom instance from BinPath so Windows allows replacing the binary.
+        Get-Process -Name "agy-byom" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $BinPath } |
+            ForEach-Object {
+                try {
+                    Stop-Process -Id $_.Id -Force -ErrorAction Stop
+                    $_.WaitForExit(5000) | Out-Null
+                } catch {}
+            }
+        Move-Item -Force -LiteralPath $Tmp -Destination $BinPath
+        Write-Host "Downloaded release binary: $BinPath"
+    } catch {
+        Remove-Item -Force -LiteralPath $Tmp -ErrorAction SilentlyContinue
+        throw
+    }
 }
 
 # Add BinDir to User PATH if missing
