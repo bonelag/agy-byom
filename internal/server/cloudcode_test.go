@@ -674,3 +674,46 @@ func TestInjectBYOMModelsRespectsDefaultEffort(t *testing.T) {
 		t.Fatalf("expected medium variant first in agentModelSorts, got %+v", ids)
 	}
 }
+
+func TestBuildCatalogModelEntryEmitsCheckpointerForLargeContext(t *testing.T) {
+	cfg := config.DefaultConfig()
+	m := config.ModelConfig{
+		ID:            "agr/gpt-6.2-sol",
+		Alias:         "agr-gpt-6.2-sol",
+		Name:          "GPT 6.2 Sol",
+		Enabled:       true,
+		Reasoning:     true,
+		ContextWindow: 1000000,
+		MaxTokens:     32000,
+	}
+	entry := buildCatalogModelEntry("MODEL_PLACEHOLDER_M334", m, cfg, "GPT 6.2 Sol (High)", "high", 3)
+	if got := entry["maxTokens"]; got != 1040000 {
+		t.Fatalf("maxTokens = %v, want 1040000", got)
+	}
+	me, ok := entry["modelExperiments"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected modelExperiments on catalog entry, got %T", entry["modelExperiments"])
+	}
+	exps, ok := me["experiments"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected experiments map, got %T", me["experiments"])
+	}
+	ckptVal, ok := exps["CASCADE_USE_EXPERIMENT_CHECKPOINTER"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing CASCADE_USE_EXPERIMENT_CHECKPOINTER experiment")
+	}
+	rawStr, _ := ckptVal["stringValue"].(string)
+	var ckpt map[string]any
+	if err := json.Unmarshal([]byte(rawStr), &ckpt); err != nil {
+		t.Fatalf("unmarshal checkpointer JSON: %v (raw=%q)", err, rawStr)
+	}
+	if ckpt["max_token_limit"] != "1000000" {
+		t.Fatalf("max_token_limit = %v, want 1000000", ckpt["max_token_limit"])
+	}
+	if ckpt["max_output_tokens"] != "32000" {
+		t.Fatalf("max_output_tokens = %v, want 32000", ckpt["max_output_tokens"])
+	}
+	if ckpt["checkpoint_model"] != "MODEL_PLACEHOLDER_M334" {
+		t.Fatalf("checkpoint_model = %v, want MODEL_PLACEHOLDER_M334", ckpt["checkpoint_model"])
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -762,7 +763,64 @@ func buildCatalogModelEntry(slot string, m config.ModelConfig, cfg config.Config
 	if m.Reasoning {
 		entry["thinkingLevel"] = thinkingLevel
 	}
+	// Antigravity's default checkpoint config for API_PROVIDER_GOOGLE_GEMINI
+	// clamps max_token_limit to 256000 unless CASCADE_USE_EXPERIMENT_CHECKPOINTER
+	// is supplied in modelExperiments. Emit it so models with >256k context
+	// windows (e.g. 400k, 1M) expose their full configured limit.
+	if ckptJSON := buildCheckpointerExperimentJSON(slot, maxTok, maxOut); ckptJSON != "" {
+		entry["modelExperiments"] = map[string]any{
+			"experiments": map[string]any{
+				"CASCADE_USE_EXPERIMENT_CHECKPOINTER": map[string]any{
+					"stringValue": ckptJSON,
+				},
+			},
+		}
+	}
 	return entry
+}
+
+func buildCheckpointerExperimentJSON(slot string, maxTok int, maxOut int) string {
+	if maxTok <= 0 {
+		return ""
+	}
+	tokenThreshold := min(50000, maxTok/2)
+	if tokenThreshold <= 0 {
+		tokenThreshold = 1000
+	}
+	ckptMaxOut := min(maxOut, 32768)
+	if ckptMaxOut <= 0 {
+		ckptMaxOut = 16384
+	}
+	payload := map[string]any{
+		"strategy":                       "CHECKPOINT_STRATEGY_SAME_MODEL",
+		"max_token_limit":                strconv.Itoa(maxTok),
+		"token_threshold":                strconv.Itoa(tokenThreshold),
+		"max_overhead_ratio":             "0.15",
+		"enabled":                        true,
+		"max_output_tokens":              strconv.Itoa(ckptMaxOut),
+		"checkpoint_model":               slot,
+		"use_last_planner_model":         true,
+		"is_sync":                        true,
+		"max_user_requests":              10,
+		"include_last_user_message":      true,
+		"include_conversation_log":       false,
+		"include_running_task_snapshots": true,
+		"include_subagent_snapshots":     true,
+		"include_artifact_snapshots":     true,
+		"retry_config": map[string]any{
+			"max_retries":               4,
+			"initial_sleep_duration_ms": 1000,
+			"exponential_multiplier":    2,
+			"include_error_feedback":    false,
+		},
+		"session_summary_prompt_override": "",
+		"use_model_reported_token_count":  true,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
 }
 
 func appendToAgentModelSorts(doc map[string]any, keys []string) {
