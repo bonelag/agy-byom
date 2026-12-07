@@ -14,9 +14,15 @@ if ! command -v go >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> Building agy-byom..."
+echo "==> Syncing embedded plugin & building agy-byom..."
 mkdir -p "${BIN_DIR}"
-(cd "${REPO_DIR}" && go build -trimpath -ldflags="-s -w" -o "${BIN_PATH}" ./cmd/agy-byom)
+(
+  cd "${REPO_DIR}"
+  rm -rf internal/plugin/dist
+  mkdir -p internal/plugin/dist
+  cp -r plugin/. internal/plugin/dist/
+  go build -trimpath -ldflags="-s -w" -o "${BIN_PATH}" ./cmd/agy-byom
+)
 chmod 755 "${BIN_PATH}"
 echo "✓ Installed binary: ${BIN_PATH}"
 

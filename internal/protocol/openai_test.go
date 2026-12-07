@@ -258,3 +258,65 @@ func TestValidateOpenAIUnaryError(t *testing.T) {
 		t.Fatalf("expected nil response to pass validation, got %v", err)
 	}
 }
+
+// ---- outgoing tool-call normalization --------------------------------------
+
+func TestOpenAIUnaryToGeminiNormalizesToolArgs(t *testing.T) {
+	resp := &OpenAIResponse{
+		ID: "chatcmpl_norm",
+		Choices: []OpenAIChoice{{
+			FinishReason: "tool_calls",
+			Message: &OpenAIRespMsg{
+				Role: "assistant",
+				ToolCalls: []OpenAIToolCall{{
+					ID:   "call_ws",
+					Type: "function",
+					Function: OpenAIFunctionCall{
+						Name:      "write_file",
+						Arguments: `{"Path":"/repo/x.md","Content":"{\"a\":1}","ArtifactMetadata":{"Summary":"s"}}`,
+					},
+				}},
+			},
+		}},
+	}
+	g, _ := OpenAIUnaryToGemini(resp, "test/model", writeFileToolCtx())
+	fc := g.Candidates[0].Content.Parts[0].FunctionCall
+	if _, has := fc.Args["ArtifactMetadata"]; has {
+		t.Fatalf("workspace write kept ArtifactMetadata: %#v", fc.Args)
+	}
+	if fc.Args["Content"] != `{"a":1}` {
+		t.Fatalf("explicit string Content coerced: %#v", fc.Args["Content"])
+	}
+}
+
+func TestStreamOpenAIToGeminiNormalizesToolArgs(t *testing.T) {
+	sse := strings.Join([]string{
+		`data: {"id":"c_norm","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_mcp","function":{"name":"call_mcp_tool","arguments":"{\"Arguments\":\"{\\\"n\\\":2}\"}"}}]}}]}`,
+		`data: {"id":"c_norm","choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+	}, "\n")
+	var calls []*GeminiFunctionCall
+	_, err := StreamOpenAIToGemini(strings.NewReader(sse), "test/model", func(c *GeminiResponse) error {
+		for _, cand := range c.Candidates {
+			if cand.Content == nil {
+				continue
+			}
+			for _, p := range cand.Content.Parts {
+				if p.FunctionCall != nil {
+					calls = append(calls, p.FunctionCall)
+				}
+			}
+		}
+		return nil
+	}, writeFileToolCtx())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 tool call, got %d", len(calls))
+	}
+	m, ok := calls[0].Args["Arguments"].(map[string]any)
+	if !ok || m["n"] != float64(2) {
+		t.Fatalf("stringified Arguments not coerced on stream: %#v", calls[0].Args)
+	}
+}

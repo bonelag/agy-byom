@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"agy-byom/internal/auth"
@@ -43,12 +44,9 @@ func (s *Server) handleKiroSignOut(w http.ResponseWriter, _ *http.Request) {
 }
 
 // handleKiroUsage reports the signed-in Kiro account's plan and live credit
-// use. It is cached for a minute; POST asks Kiro again.
+// use (supporting BYOM sign-in as well as kiro-cli and Kiro IDE credentials).
+// It is cached for a minute; POST asks Kiro again.
 func (s *Server) handleKiroUsage(w http.ResponseWriter, r *http.Request) {
-	if !auth.KiroSignedIn() {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "signedIn": false})
-		return
-	}
 	s.kiroUsage.Lock()
 	defer s.kiroUsage.Unlock()
 	if r.Method != http.MethodPost && s.kiroUsage.ok && time.Since(s.kiroUsage.at) < time.Minute {
@@ -59,6 +57,11 @@ func (s *Server) handleKiroUsage(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	acct, err := auth.KiroUsage(ctx, "")
 	if err != nil {
+		if !auth.KiroSignedIn() && strings.Contains(err.Error(), "Kiro isn't signed in") {
+			s.kiroUsage.ok = false
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "signedIn": false})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "signedIn": true, "error": err.Error()})
 		return
 	}

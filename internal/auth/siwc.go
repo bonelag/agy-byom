@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -24,6 +25,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"agy-byom/internal/filelock"
 )
 
 const (
@@ -32,6 +35,12 @@ const (
 	SIWCSharingScope       = "chatgpt.tokens.use.direct"
 	clockSkew              = 5 * time.Minute
 )
+
+// storeLockTimeout bounds waiting for a peer process (CLI vs gateway) that
+// holds the accounts-store file lock, e.g. mid store write. On timeout
+// callers get an error and never proceed unlocked. A var so tests can
+// shorten the wait.
+var storeLockTimeout = 30 * time.Second
 
 var siwcGrantErrors = map[string]bool{
 	"invalid_grant":             true,
@@ -137,10 +146,24 @@ type SIWCManager struct {
 	httpClient  *http.Client
 	now         func() time.Time
 
-	// Per-account refresh locks: refreshing account A must never block
-	// account B (a slow OpenAI token endpoint would otherwise stall the pool).
-	refreshLocksMu sync.Mutex
-	refreshLocks   map[string]*sync.Mutex
+	// Lock order (always outer → inner, never the reverse):
+	//   refreshLocks[id] (per-account refresh mutex)
+	//   → per-account refresh file lock (cross-process; one lock file per
+	//     account, named <store>.refresh-<sha256(accountID)[:16]>.lock)
+	//   → store file lock (cross-process, via lockStore; depth-counted so
+	//     same-process callers join an existing hold instead of blocking)
+	//   → m.mu (short critical sections; never held across I/O or network).
+	// m.mu may also be taken alone for read-only snapshots. storeLockMu
+	// guards only the depth counter. The per-account refresh file lock is
+	// held across the token exchange, so two processes can never spend the
+	// same refresh token, while the store file lock is held only for the
+	// short read/merge/write sections — a slow exchange for account A
+	// therefore never delays account B (H4, round 2).
+	storeLockMu      sync.Mutex
+	storeLockDepth   int
+	storeLockRelease func()
+	refreshLocksMu   sync.Mutex
+	refreshLocks     map[string]*sync.Mutex
 
 	// In-memory pool state (cooldowns, round-robin cursor, counters).
 	poolMu    sync.Mutex
@@ -159,6 +182,10 @@ type SIWCManager struct {
 	jwks     *jwksDoc
 
 	browserOpener func(string) error // nil → OpenExternalURL; overridden in tests
+
+	// storeWriteFailHook, when set, is called before every store write and
+	// its error aborts the write. Test-only seam (nil in production).
+	storeWriteFailHook func() error
 
 	loginMu     sync.Mutex
 	loginCancel context.CancelFunc
@@ -333,63 +360,51 @@ func (m *SIWCManager) CancelSignIn() bool {
 }
 
 func (m *SIWCManager) Activate(id string) ([]AccountSummary, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	accounts, err := m.readLocked()
-	if err != nil {
-		return nil, err
-	}
-	found := false
-	for i := range accounts {
-		if accounts[i].ID == id {
-			accounts[i].Active = true
-			found = true
-		} else {
-			accounts[i].Active = false
+	if err := m.updateStore(func(doc accountStoreFile) (accountStoreFile, error) {
+		found := false
+		for i := range doc.Accounts {
+			if doc.Accounts[i].ID == id {
+				doc.Accounts[i].Active = true
+				found = true
+			} else {
+				doc.Accounts[i].Active = false
+			}
 		}
-	}
-	if !found {
-		return nil, fmt.Errorf("ChatGPT account %q not found", id)
-	}
-	if err := m.writeLocked(accounts); err != nil {
+		if !found {
+			return doc, fmt.Errorf("ChatGPT account %q not found", id)
+		}
+		return doc, nil
+	}); err != nil {
 		return nil, err
 	}
-	out := make([]AccountSummary, 0, len(accounts))
-	for _, a := range accounts {
-		out = append(out, m.summarizeWithPool(a))
-	}
-	return out, nil
+	return m.List()
 }
 
 func (m *SIWCManager) Remove(ctx context.Context, id string) ([]AccountSummary, error) {
-	m.mu.Lock()
-	accounts, err := m.readLocked()
-	if err != nil {
-		m.mu.Unlock()
-		return nil, err
-	}
 	var target *Account
 	var kept []Account
-	for i := range accounts {
-		if accounts[i].ID == id {
-			cp := accounts[i]
-			target = &cp
-			continue
+	if err := m.updateStore(func(doc accountStoreFile) (accountStoreFile, error) {
+		target = nil
+		kept = nil
+		for i := range doc.Accounts {
+			if doc.Accounts[i].ID == id {
+				cp := doc.Accounts[i]
+				target = &cp
+				continue
+			}
+			kept = append(kept, doc.Accounts[i])
 		}
-		kept = append(kept, accounts[i])
-	}
-	if target == nil {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("ChatGPT account %q not found", id)
-	}
-	if target.Active && len(kept) > 0 {
-		kept[0].Active = true
-	}
-	if err := m.writeLocked(kept); err != nil {
-		m.mu.Unlock()
+		if target == nil {
+			return doc, fmt.Errorf("ChatGPT account %q not found", id)
+		}
+		if target.Active && len(kept) > 0 {
+			kept[0].Active = true
+		}
+		doc.Accounts = kept
+		return doc, nil
+	}); err != nil {
 		return nil, err
 	}
-	m.mu.Unlock()
 
 	m.poolMu.Lock()
 	delete(m.poolState, id)
@@ -657,8 +672,12 @@ func (m *SIWCManager) runSignIn(loginCtx context.Context, existingID string, rec
 	if len(onAuthURL) > 0 && onAuthURL[0] != nil {
 		onAuthURL[0](authURLStr)
 	}
+	// A missing browser (headless box, SSH session, systemd --user service)
+	// must not kill the flow: the callback server is already listening, and the
+	// URL has been handed to onAuthURL / SignInStatus.LoginURL for a manual
+	// sign-in from another machine's browser.
 	if err := openBrowser(authURLStr); err != nil {
-		return AccountSummary{}, fmt.Errorf("open browser for ChatGPT sign-in: %w", err)
+		log.Printf("[siwc] could not open a browser for ChatGPT sign-in (%v); open this URL manually to finish signing in: %s", err, authURLStr)
 	}
 
 	var res cbResult
@@ -757,6 +776,11 @@ func (m *SIWCManager) runSignIn(loginCtx context.Context, existingID string, rec
 		acc.ID = existing.ID
 	}
 
+	release, err := m.lockStore(loginCtx)
+	if err != nil {
+		return AccountSummary{}, err
+	}
+	defer release()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	accounts, err := m.readLocked()
@@ -917,20 +941,45 @@ func (m *SIWCManager) tokenForAccount(ctx context.Context, accountID string, for
 		return m.tokenInfo(acc), errors.New("ChatGPT session requires re-authentication")
 	}
 	isCodex := normalizeAuthMode(acc.AuthMode) == AuthModeCodex
+	tokenBefore := acc.AccessToken
 
-	nowMs := m.now().UnixMilli()
-	// The provider may forbid refreshing before earliest_refresh_at; hammering
-	// the endpoint earlier can get the refresh token flagged as reused. Until
-	// then, keep serving the cached access token while it is still valid.
-	if acc.EarliestRefreshAt > nowMs && acc.ExpiresAt > nowMs {
+	// Cheap pre-check before the store lock: skip the exchange (and taking
+	// the file lock) when the cached token is still serviceable.
+	if !m.needsRefresh(acc, force, staleToken) {
 		return m.tokenInfo(acc), nil
 	}
-	if force {
-		// A concurrent caller may have refreshed while we waited on refreshMu.
-		if len(staleToken) > 0 && staleToken[0] != "" && acc.AccessToken != staleToken[0] && acc.ExpiresAt > nowMs+int64((5*time.Minute).Milliseconds()) {
+	if acc.RefreshToken == "" {
+		if acc.ExpiresAt > m.now().UnixMilli() {
 			return m.tokenInfo(acc), nil
 		}
-	} else if acc.ExpiresAt > nowMs+int64((5*time.Minute).Milliseconds()) {
+		return m.tokenInfo(acc), errors.New("ChatGPT access token expired and no refresh token is available")
+	}
+
+	// Cross-process exclusion for the token exchange is per ACCOUNT: a slow
+	// exchange for account A must never delay account B. The lock file name
+	// carries only a truncated SHA-256 of the account ID, never the raw ID.
+	releaseRefresh, err := m.lockAccountRefreshFile(ctx, targetID)
+	if err != nil {
+		return TokenInfo{}, err
+	}
+	defer releaseRefresh()
+
+	// Re-read the account under the store lock (short section, released
+	// before the network exchange): a peer process may have rotated the
+	// token while we waited for the per-account lock.
+	acc, err = m.readAccountLocked(ctx, targetID)
+	if err != nil {
+		return TokenInfo{}, err
+	}
+	if acc.Status == "reauth_required" || acc.AccessToken == "" {
+		return m.tokenInfo(acc), errors.New("ChatGPT session requires re-authentication")
+	}
+	nowMs := m.now().UnixMilli()
+	if acc.AccessToken != tokenBefore && acc.ExpiresAt > nowMs+int64((5*time.Minute).Milliseconds()) {
+		// A peer process refreshed while we waited for the per-account lock.
+		return m.tokenInfo(acc), nil
+	}
+	if !m.needsRefresh(acc, force, staleToken) {
 		return m.tokenInfo(acc), nil
 	}
 	if acc.RefreshToken == "" {
@@ -948,7 +997,11 @@ func (m *SIWCManager) tokenForAccount(ctx context.Context, accountID string, for
 	if !isCodex {
 		refreshForm.Set("resource", m.resourceURL)
 	}
-	tokData, err := m.exchangeTokens(ctx, refreshForm)
+	// The exchange runs holding only the per-account lock, so it is bounded
+	// in time: a hung upstream must not pin the account lock forever.
+	exchangeCtx, cancelExchange := context.WithTimeout(ctx, m.exchangeTimeout())
+	tokData, err := m.exchangeTokens(exchangeCtx, refreshForm)
+	cancelExchange()
 	if err != nil {
 		var se *SIWCError
 		if errors.As(err, &se) && siwcGrantErrors[se.Code] {
@@ -957,24 +1010,25 @@ func (m *SIWCManager) tokenForAccount(ctx context.Context, accountID string, for
 			acc.RefreshToken = ""
 			acc.Scopes = nil
 			acc.SharingEnabled = false
-			m.mu.Lock()
-			if fresh, rerr := m.readLocked(); rerr == nil {
-				for i := range fresh {
-					if fresh[i].ID == acc.ID {
-						acc.Active = fresh[i].Active
-						fresh[i] = acc
-						_ = m.writeLocked(fresh)
-						break
-					}
-				}
+			acc.UpdatedAt = m.now().UTC()
+			// Persisting the reauth state must not fail silently: the
+			// caller only sees the grant error, so surface the write
+			// failure too (account ID only, never token values).
+			if _, perr := m.writeBackRefreshed(ctx, acc); perr != nil {
+				log.Printf("[siwc] warning: could not persist reauth state for account %s: %v", acc.ID, perr)
+				err = errors.Join(err, perr)
 			}
-			m.mu.Unlock()
 		}
 		return m.tokenInfo(acc), err
 	}
 
 	if tokData.IDToken != "" {
-		sub, email, name, verr := m.verifyIDToken(ctx, tokData.IDToken, acc.ClientID, "", m.now())
+		// Verification gets its own budget: it must not inherit an
+		// exhausted exchange deadline, otherwise a rotated token would be
+		// thrown away without being persisted.
+		verifyCtx, cancelVerify := context.WithTimeout(ctx, m.exchangeTimeout())
+		sub, email, name, verr := m.verifyIDToken(verifyCtx, tokData.IDToken, acc.ClientID, "", m.now())
+		cancelVerify()
 		if verr != nil {
 			return m.tokenInfo(acc), verr
 		}
@@ -1025,29 +1079,81 @@ func (m *SIWCManager) tokenForAccount(ctx context.Context, accountID string, for
 	acc.Status = "connected"
 	acc.UpdatedAt = m.now().UTC()
 
+	// Write the rotated token back under the store lock (short section).
+	// The upstream refresh token is already spent at this point, so a lost
+	// write-back would leave the store holding a dead token: retry once,
+	// then warn loudly instead of failing silently.
+	out, werr := m.writeBackRefreshed(ctx, acc)
+	if werr != nil {
+		out, werr = m.writeBackRefreshed(ctx, acc)
+	}
+	if werr != nil {
+		log.Printf("[siwc] WARNING: account %s: refresh token rotated but the new token was not persisted: %v; the next refresh will need a new sign-in", acc.ID, werr)
+	}
+	return m.tokenInfo(out), werr
+}
+
+// readAccountLocked re-reads one account from the store under the store
+// file lock (a short critical section, never across network I/O).
+func (m *SIWCManager) readAccountLocked(ctx context.Context, accountID string) (Account, error) {
+	release, err := m.lockStore(ctx)
+	if err != nil {
+		return Account{}, err
+	}
+	defer release()
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	accounts, err := m.readLocked()
+	if err != nil {
+		return Account{}, err
+	}
+	for i := range accounts {
+		if accounts[i].ID == accountID {
+			return accounts[i], nil
+		}
+	}
+	return Account{}, fmt.Errorf("ChatGPT account %q not found", accountID)
+}
+
+// writeBackRefreshed merges the refresh-owned fields of acc into the
+// stored account and writes the store back, re-reading the store under the
+// store file lock first (so a concurrent writer is never overwritten with a
+// stale snapshot). It returns the merged record even when the write fails,
+// so the caller can still serve the freshly rotated token; read and write
+// failures are joined into the returned error.
+//
+// An account that is no longer in the store is not an error: there is
+// nothing left to update.
+func (m *SIWCManager) writeBackRefreshed(ctx context.Context, acc Account) (Account, error) {
+	// The refresh token was already rotated upstream, so the write-back must
+	// not be cancelled by a disconnecting client: it would leave the store
+	// holding the spent token. The store lock's own bounded wait applies.
+	release, err := m.lockStore(context.WithoutCancel(ctx))
+	if err != nil {
+		return acc, err
+	}
+	defer release()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := acc
+	var errs []error
 	fresh, rerr := m.readLocked()
 	if rerr != nil {
-		m.mu.Unlock()
-		return m.tokenInfo(acc), rerr
+		errs = append(errs, fmt.Errorf("read accounts store: %w", rerr))
+		return out, errors.Join(errs...)
 	}
-	foundIdx := -1
 	for i := range fresh {
-		if fresh[i].ID == acc.ID {
-			foundIdx = i
-			break
+		if fresh[i].ID != acc.ID {
+			continue
 		}
-	}
-	if foundIdx >= 0 {
-		acc.Active = fresh[foundIdx].Active
-		fresh[foundIdx] = acc
+		fresh[i] = mergeRefreshedAccount(fresh[i], acc)
+		out = fresh[i]
 		if werr := m.writeLocked(fresh); werr != nil {
-			m.mu.Unlock()
-			return m.tokenInfo(acc), werr
+			errs = append(errs, fmt.Errorf("write accounts store: %w", werr))
 		}
+		return out, errors.Join(errs...)
 	}
-	m.mu.Unlock()
-	return m.tokenInfo(acc), nil
+	return out, nil
 }
 
 type tokenResponse struct {
@@ -1386,6 +1492,162 @@ func audienceIncludes(aud any, clientID string) bool {
 	return false
 }
 
+// mergeRefreshedAccount copies only the fields a token refresh owns from the
+// refreshed record onto the freshly re-read store record. Every user- or
+// sign-in-controlled field (ID, Subject, ClientID, HostID, AuthMode, Active,
+// Disabled, Priority) keeps its current value, so a disable/reorder made
+// while the refresh was in flight is never reverted.
+//
+// Copied unconditionally: Status, Scopes, SharingEnabled, AccessToken,
+// RefreshToken, ExpiresAt, EarliestRefreshAt, UpdatedAt. Copied only when
+// non-empty: Email, Name, ChatGPTAccountID, PlanType — the refresh path
+// fills those only when the upstream response carries them, so an empty
+// value must not wipe an enrichment a peer process wrote meanwhile.
+//
+// On the grant-error path the same list applies with the tokens already
+// cleared and Status set to reauth_required.
+func mergeRefreshedAccount(fresh, refreshed Account) Account {
+	if refreshed.Email != "" {
+		fresh.Email = refreshed.Email
+	}
+	if refreshed.Name != "" {
+		fresh.Name = refreshed.Name
+	}
+	if refreshed.ChatGPTAccountID != "" {
+		fresh.ChatGPTAccountID = refreshed.ChatGPTAccountID
+	}
+	if refreshed.PlanType != "" {
+		fresh.PlanType = refreshed.PlanType
+	}
+	fresh.Status = refreshed.Status
+	fresh.Scopes = refreshed.Scopes
+	fresh.SharingEnabled = refreshed.SharingEnabled
+	fresh.AccessToken = refreshed.AccessToken
+	fresh.RefreshToken = refreshed.RefreshToken
+	fresh.ExpiresAt = refreshed.ExpiresAt
+	fresh.EarliestRefreshAt = refreshed.EarliestRefreshAt
+	fresh.UpdatedAt = refreshed.UpdatedAt
+	return fresh
+}
+
+// needsRefresh decides whether a token exchange is required for acc.
+// A forced refresh (upstream rejected the token, e.g. a 401 before local
+// expiry) bypasses the earliest_refresh_at gate; only the stale-token dedupe
+// applies (a concurrent caller may already have rotated it). A non-forced
+// call keeps serving the cached token while the provider forbids refreshing
+// (earliest_refresh_at in the future) or it is outside the 5-minute expiry
+// window — hammering the endpoint early can flag the refresh token as reused.
+func (m *SIWCManager) needsRefresh(acc Account, force bool, staleToken []string) bool {
+	nowMs := m.now().UnixMilli()
+	if force {
+		if len(staleToken) > 0 && staleToken[0] != "" && acc.AccessToken != staleToken[0] && acc.ExpiresAt > nowMs+int64((5*time.Minute).Milliseconds()) {
+			return false
+		}
+		return true
+	}
+	if acc.EarliestRefreshAt > nowMs && acc.ExpiresAt > nowMs {
+		return false
+	}
+	return acc.ExpiresAt <= nowMs+int64((5*time.Minute).Milliseconds())
+}
+
+// lockAccountRefresh takes the cross-process lock that guards one account's
+// refresh-token exchange. The lock file sits next to the store and is named
+// <store>.refresh-<sha256(accountID)[:16]>.lock — the raw account ID never
+// appears in a file name, only a truncated SHA-256 of it. The bounded wait
+// keeps a stuck peer from blocking this account forever.
+//
+// Lock order: this lock is taken AFTER the per-account refresh mutex and
+// BEFORE the store lock (see the lock order on SIWCManager).
+func (m *SIWCManager) lockAccountRefreshFile(ctx context.Context, accountID string) (func(), error) {
+	sum := sha256.Sum256([]byte(accountID))
+	path := fmt.Sprintf("%s.refresh-%x.lock", m.path, sum[:8])
+	release, err := filelock.Acquire(ctx, path, storeLockTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("acquire refresh lock for account %s: %w", accountID, err)
+	}
+	return release, nil
+}
+
+// exchangeTimeout bounds one refresh-token exchange. The exchange runs
+// outside the store lock, but it still holds the per-account refresh lock,
+// so it must not hang forever: cap it at 20s, or the HTTP client timeout
+// when that is shorter.
+func (m *SIWCManager) exchangeTimeout() time.Duration {
+	const max = 20 * time.Second
+	if m.httpClient != nil && m.httpClient.Timeout > 0 && m.httpClient.Timeout < max {
+		return m.httpClient.Timeout
+	}
+	return max
+}
+
+// lockStore acquires the cross-process advisory lock guarding the accounts
+// store (CLI and gateway share the same file). Same-process callers join an
+// existing hold (the process already owns the flock; m.mu serializes the
+// actual read→modify→write), so a user edit is never blocked behind a slow
+// token exchange. Never call this while holding m.mu (see the lock order on
+// SIWCManager). The returned release must be called exactly once.
+func (m *SIWCManager) lockStore(ctx context.Context) (func(), error) {
+	m.storeLockMu.Lock()
+	if m.storeLockDepth > 0 {
+		m.storeLockDepth++
+		m.storeLockMu.Unlock()
+		return m.unlockStore, nil
+	}
+	release, err := filelock.Acquire(ctx, m.path+".lock", storeLockTimeout)
+	if err != nil {
+		m.storeLockMu.Unlock()
+		return nil, err
+	}
+	m.storeLockDepth = 1
+	m.storeLockRelease = release
+	m.storeLockMu.Unlock()
+	return m.unlockStore, nil
+}
+
+func (m *SIWCManager) unlockStore() {
+	m.storeLockMu.Lock()
+	if m.storeLockDepth <= 0 {
+		depth := m.storeLockDepth
+		m.storeLockMu.Unlock()
+		log.Printf("[siwc] warning: unlockStore called without a matching lockStore (depth=%d)", depth)
+		return
+	}
+	m.storeLockDepth--
+	if m.storeLockDepth > 0 {
+		m.storeLockMu.Unlock()
+		return
+	}
+	release := m.storeLockRelease
+	m.storeLockRelease = nil
+	m.storeLockMu.Unlock()
+	release()
+}
+
+// updateStore runs one read→modify→write cycle on the store with the
+// cross-process lock held and m.mu serializing the cycle; fn receives the
+// document re-read inside the lock, so concurrent writers (including other
+// processes) can never be overwritten with a stale snapshot. fn must not
+// block on other manager locks: it runs under m.mu.
+func (m *SIWCManager) updateStore(fn func(accountStoreFile) (accountStoreFile, error)) error {
+	release, err := m.lockStore(context.Background())
+	if err != nil {
+		return err
+	}
+	defer release()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	doc, err := m.readStoreLocked()
+	if err != nil {
+		return err
+	}
+	doc, err = fn(doc)
+	if err != nil {
+		return err
+	}
+	return m.writeStoreLocked(doc)
+}
+
 func (m *SIWCManager) readLocked() ([]Account, error) {
 	doc, err := m.readStoreLocked()
 	return doc.Accounts, err
@@ -1417,6 +1679,7 @@ func (m *SIWCManager) readStoreLocked() (accountStoreFile, error) {
 
 // writeLocked persists accounts while preserving the stored pool config, so
 // Activate/Remove/sign-in/refresh can never silently drop pool settings.
+// The caller must hold the store file lock (lockStore) and m.mu.
 func (m *SIWCManager) writeLocked(accounts []Account) error {
 	doc, err := m.readStoreLocked()
 	if err != nil {
@@ -1428,6 +1691,11 @@ func (m *SIWCManager) writeLocked(accounts []Account) error {
 }
 
 func (m *SIWCManager) writeStoreLocked(doc accountStoreFile) error {
+	if m.storeWriteFailHook != nil {
+		if err := m.storeWriteFailHook(); err != nil {
+			return err
+		}
+	}
 	dir := filepath.Dir(m.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err

@@ -211,3 +211,45 @@ func TestIDESettingsBrokenJSONLeftUntouched(t *testing.T) {
 		t.Fatal("broken settings file must be left byte-identical")
 	}
 }
+
+func TestIDESettingsIPv6ApplyAndRemove(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	if err := os.WriteFile(path, []byte(`{"editor.fontSize": 14}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := ideTestConfig(t, path)
+	cfg.Server.Host = "::1"
+	cfg.Server.Port = 24180
+
+	applied, err := applyIDESettings(cfg)
+	if err != nil || !applied {
+		t.Fatalf("applyIDESettings IPv6: applied=%v err=%v", applied, err)
+	}
+	st := GetIDESyncStatus(cfg)
+	if !st.InSync || st.CloudCodeURL != "http://[::1]:24180" {
+		t.Fatalf("expected inSync with IPv6 URL, got %+v", st)
+	}
+
+	// Changing port on IPv6 updates GOOGLE_GEMINI_BASE_URL cleanly, and remove cleans up.
+	cfg.Server.Port = 24181
+	if _, err := applyIDESettings(cfg); err != nil {
+		t.Fatalf("re-apply IPv6 port: %v", err)
+	}
+	if st2 := GetIDESyncStatus(cfg); !st2.InSync || st2.CloudCodeURL != "http://[::1]:24181" {
+		t.Fatalf("expected updated IPv6 port inSync, got %+v", st2)
+	}
+
+	if err := removeIDESettings(cfg); err != nil {
+		t.Fatalf("removeIDESettings IPv6: %v", err)
+	}
+	raw, _ := os.ReadFile(path)
+	var doc map[string]any
+	_ = json.Unmarshal(raw, &doc)
+	if _, ok := doc[ideCloudCodeURLKey]; ok {
+		t.Fatalf("expected %s removed for IPv6", ideCloudCodeURLKey)
+	}
+	if _, ok := doc[ideLSEnvKey]; ok {
+		t.Fatalf("expected %s removed for IPv6, got %+v", ideLSEnvKey, doc[ideLSEnvKey])
+	}
+}

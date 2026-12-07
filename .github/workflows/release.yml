@@ -22,7 +22,7 @@ jobs:
           go vet ./...
           go test -race -count=1 ./...
       - name: Build all platforms
-        run: make cross
+        run: BUILD_ORIGIN=release make cross
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:

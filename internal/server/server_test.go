@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"agy-byom/internal/auth"
 	"agy-byom/internal/config"
 	"agy-byom/internal/protocol"
 	"agy-byom/internal/telemetry"
@@ -843,6 +845,10 @@ func TestHandleGeminiProxyDoesNotFallbackNativeModelWithLocalKey(t *testing.T) {
 	}}
 	cfg.Routing.DefaultModel = "gemini-api/gemini-3.8-flash"
 	cfg.Routing.TierMap["pro"] = "gemini-api/gemini-3.8-flash"
+	cfg.Routing.TierMap["flash"] = "gemini-api/gemini-3.8-flash"
+	cfg.Routing.SubagentRoutes = map[string]config.SubagentRouteConfig{
+		"research": {Model: "gemini-api/gemini-3.8-flash", Effort: "max"},
+	}
 	if err := store.Save(cfg); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
@@ -850,7 +856,7 @@ func TestHandleGeminiProxyDoesNotFallbackNativeModelWithLocalKey(t *testing.T) {
 	srv := New(store, telemetry.NewStore(filepath.Join(dir, "data")))
 	srv.geminiUpstreamURL = nativeUpstream.URL
 	for _, model := range []string{"gemini-4-hydrogen", "gemini-4-neon"} {
-		req := httptest.NewRequest(http.MethodPost, "/v1beta/models/"+model+":generateContent", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`))
+		req := httptest.NewRequest(http.MethodPost, "/v1beta/models/"+model+":generateContent", strings.NewReader(`{"systemInstruction":{"parts":[{"text":"You are a research subagent."}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("x-goog-api-key", "agy-byom-local")
 		resp := httptest.NewRecorder()
@@ -924,5 +930,224 @@ func TestHandleGeminiProxyPassthroughRealGoogleKey(t *testing.T) {
 	}
 	if upstreamKeyHeader != "AIzaSyRealUserGoogleKey123" || upstreamAuthHeader != "" {
 		t.Fatalf("unexpected upstream headers key=%q auth=%q", upstreamKeyHeader, upstreamAuthHeader)
+	}
+}
+
+func TestSubagentPassthroughDoesNotInterceptGoogleRequests(t *testing.T) {
+	var gotMu sync.Mutex
+	var gotURI, gotKey, gotAuth string
+	var gotBody []byte
+	googleUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotMu.Lock()
+		gotURI = r.URL.RequestURI()
+		gotKey = r.Header.Get("x-goog-api-key")
+		gotAuth = r.Header.Get("Authorization")
+		gotBody = body
+		gotMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}]}`)
+	}))
+	defer googleUpstream.Close()
+
+	dir := t.TempDir()
+	store, err := config.NewStore(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := store.Get()
+	cfg.Providers = []config.ProviderConfig{{
+		ID: "gemini-api", Name: "Google AI Studio", Enabled: true,
+		API: "openai-compatible", BaseURL: googleUpstream.URL,
+		APIKey: config.NewSecret("sk-byom-test"),
+		Models: []config.ModelConfig{{ID: "gemini-3.8-flash", Alias: "gemini-3.8-flash", Enabled: true}},
+	}}
+	cfg.Routing.SubagentRoutes = map[string]config.SubagentRouteConfig{
+		"research": {Model: "gemini-api/gemini-3.8-flash", Effort: "max"},
+	}
+	srv := New(store, telemetry.NewStore(filepath.Join(dir, "data")))
+	srv.geminiUpstreamURL = googleUpstream.URL
+
+	const sourceBody = `{"systemInstruction":{"parts":[{"text":"You are a research subagent."}]},"contents":[{"role":"user","parts":[{"text":"Inspect this request."}]}],"generationConfig":{"temperature":0.25,"thinkingConfig":{"thinkingLevel":"LOW","thinkingBudget":8192,"includeThoughts":true}},"safetySettings":[{"category":"test","threshold":"keep"}]}`
+	tests := []struct {
+		name, model, action, effort, body, credential string
+		routingEnabled                                bool
+	}{
+		{name: "Gemini 2.5 Flash max remains byte-for-byte", model: "gemini-2.5-flash", action: "generateContent", effort: "max", body: sourceBody, credential: "x-goog-api-key", routingEnabled: true},
+		{name: "Gemini 2.5 Pro medium remains byte-for-byte", model: "gemini-2.5-pro", action: "generateContent", effort: "medium", body: sourceBody, credential: "x-goog-api-key", routingEnabled: true},
+		{name: "Gemini 2.5 Pro off remains byte-for-byte", model: "gemini-2.5-pro", action: "generateContent", effort: "off", body: sourceBody, credential: "authorization", routingEnabled: true},
+		{name: "countTokens API key remains byte-for-byte", model: "gemini-2.5-flash", action: "countTokens", effort: "max", body: sourceBody, credential: "x-goog-api-key", routingEnabled: true},
+		{name: "countTokens bearer remains byte-for-byte", model: "gemini-2.5-pro", action: "countTokens", effort: "medium", body: sourceBody, credential: "authorization", routingEnabled: true},
+		{name: "disabled routing remains raw", model: "gemini-2.5-flash", action: "generateContent", effort: "max", body: sourceBody, credential: "x-goog-api-key", routingEnabled: false},
+		{name: "invalid JSON remains raw", model: "gemini-2.5-flash", action: "generateContent", effort: "max", body: `{"`, credential: "x-goog-api-key", routingEnabled: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			enabled := tc.routingEnabled
+			current := store.Get()
+			current.Routing.SubagentRoutingEnabled = &enabled
+			current.Routing.SubagentRoutes = map[string]config.SubagentRouteConfig{
+				"research": {Model: "gemini-api/gemini-3.8-flash", Effort: tc.effort},
+			}
+			if err := store.Save(current); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+			gotMu.Lock()
+			gotURI, gotKey, gotAuth, gotBody = "", "", "", nil
+			gotMu.Unlock()
+			path := "/v1beta/models/" + tc.model + ":" + tc.action + "?alt=sse&keep=yes"
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			if tc.credential == "authorization" {
+				req.Header.Set("Authorization", "Bearer test-oauth-token-fixture")
+			} else {
+				req.Header.Set("x-goog-api-key", "test-google-api-key-fixture")
+			}
+			resp := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(resp, req)
+			if resp.Code != http.StatusOK {
+				t.Fatalf("Google passthrough status=%d body=%s", resp.Code, resp.Body.String())
+			}
+			gotMu.Lock()
+			observedURI, observedKey, observedAuth := gotURI, gotKey, gotAuth
+			observedBody := append([]byte(nil), gotBody...)
+			gotMu.Unlock()
+			if observedURI != path || observedKey != map[bool]string{true: "", false: "test-google-api-key-fixture"}[tc.credential == "authorization"] || observedAuth != map[bool]string{true: "Bearer test-oauth-token-fixture", false: ""}[tc.credential == "authorization"] {
+				t.Fatalf("Google route/auth changed: uri=%q key=%q auth=%q", observedURI, observedKey, observedAuth)
+			}
+			if !bytes.Equal(observedBody, []byte(tc.body)) {
+				t.Fatalf("passthrough body changed unexpectedly: got=%s want=%s", observedBody, tc.body)
+			}
+
+		})
+	}
+}
+
+func TestSubagentRoutingTelemetryTracksActualChatWireEffort(t *testing.T) {
+	var gotMu sync.Mutex
+	var gotModels, gotEfforts []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		gotMu.Lock()
+		gotModels = append(gotModels, payload["model"].(string))
+		gotEfforts = append(gotEfforts, payload["reasoning_effort"].(string))
+		gotMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	store, err := config.NewStore(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	newModel := func(id string) config.ModelConfig {
+		return config.ModelConfig{ID: id, Alias: id, Name: id, Enabled: true, Reasoning: true, Inputs: []string{"text"},
+			Thinking: config.ThinkingConfig{Mode: "openai", Efforts: []string{"minimal", "low", "medium", "high", "xhigh", "max"}, DefaultLevel: "medium"}}
+	}
+	cfg := store.Get()
+	cfg.Providers = []config.ProviderConfig{{
+		ID: "mock", Name: "Mock Chat", Enabled: true, API: "openai-compatible", BaseURL: upstream.URL, AuthType: "none",
+		Models: []config.ModelConfig{newModel("direct-model"), newModel("routed-model")},
+	}}
+	cfg.Routing.DefaultModel = "mock/direct-model"
+	cfg.Routing.FallbackEnabled = false
+	cfg.Routing.SubagentRoutes = map[string]config.SubagentRouteConfig{
+		"research": {Model: "mock/routed-model", Effort: "max"},
+	}
+	if err := store.Save(cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	tel := telemetry.NewStore(filepath.Join(dir, "data"))
+	srv := New(store, tel)
+
+	for _, tc := range []struct {
+		name            string
+		routingEnabled  bool
+		backgroundGuard bool
+		model           string
+		userText        string
+		wantModel       string
+		wantEffort      string
+	}{
+		{name: "routed research", routingEnabled: true, model: "direct-model", userText: "Investigate this topic", wantModel: "routed-model", wantEffort: "high"},
+		{name: "disabled keeps direct model but tags mode", routingEnabled: false, model: "direct-model", userText: "Investigate this topic", wantModel: "direct-model", wantEffort: "medium"},
+		{name: "background guard beats route and suffix", routingEnabled: true, backgroundGuard: true, model: "direct-model@high", userText: "Generate a short title for this conversation", wantModel: "direct-model", wantEffort: "low"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enabled := tc.routingEnabled
+			current := store.Get()
+			current.Routing.SubagentRoutingEnabled = &enabled
+			current.Routing.BackgroundGuard = tc.backgroundGuard
+			current.Routing.BackgroundModel = "mock/direct-model"
+			current.Routing.BackgroundEffort = "low"
+			if err := store.Save(current); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+			body := `{"systemInstruction":{"parts":[{"text":"You are a research subagent investigating evidence."}]},"contents":[{"role":"user","parts":[{"text":"` + tc.userText + `"}]}]}`
+			req := httptest.NewRequest(http.MethodPost, "/v1beta/models/"+tc.model+":generateContent", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-goog-api-key", "agy-byom-local")
+			resp := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(resp, req)
+			if resp.Code != http.StatusOK {
+				t.Fatalf("proxy status=%d body=%s", resp.Code, resp.Body.String())
+			}
+			gotMu.Lock()
+			idx := len(gotModels) - 1
+			gotModel, gotEffort := "", ""
+			if idx >= 0 {
+				gotModel, gotEffort = gotModels[idx], gotEfforts[idx]
+			}
+			gotMu.Unlock()
+			if idx < 0 || gotModel != tc.wantModel || gotEffort != tc.wantEffort {
+				t.Fatalf("wire model/effort = %s/%s, want %s/%s", gotModel, gotEffort, tc.wantModel, tc.wantEffort)
+			}
+			recent := tel.Summary(10).RecentRequests
+			if len(recent) == 0 || recent[0].SubagentMode != "research" || recent[0].Effort != tc.wantEffort {
+				t.Fatalf("telemetry does not reflect mode/wire effort: %+v", recent)
+			}
+			if tc.backgroundGuard && recent[0].RouteReason != "background-guard" {
+				t.Fatalf("expected background-guard route reason in recent requests, got %+v", recent[0])
+			}
+		})
+	}
+	sum := tel.Summary(10)
+	if len(sum.BySubagent) != 1 || sum.BySubagent[0].Mode != "research" || sum.BySubagent[0].Requests != 2 || sum.BySubagent[0].LastModelRef != "mock/direct-model" || sum.BySubagent[0].LastEffort != "medium" {
+		t.Fatalf("background-guard polluted BySubagent stats: %+v", sum.BySubagent)
+	}
+}
+
+func TestSubagentPromptCacheKeysPartitionCanonicalModes(t *testing.T) {
+	base := derivePromptCacheKey("p", "m", "")
+	research := derivePromptCacheKey("p", "m", "research")
+	browser := derivePromptCacheKey("p", "m", "browser")
+	if base == research || research == browser {
+		t.Fatalf("prompt cache keys should partition by mode: base=%q research=%q browser=%q", base, research, browser)
+	}
+	if derivePromptCacheKey("p", "m", "self") != derivePromptCacheKey("p", "m", "custom") ||
+		derivePromptCacheKey("p", "m", "find_skills") != derivePromptCacheKey("p", "m", "find-skills") {
+		t.Fatal("canonical mode aliases should share prompt cache keys")
+	}
+
+	gReq := &protocol.GeminiRequest{Contents: []protocol.GeminiContent{{Role: "user", Parts: []protocol.GeminiPart{{Text: "hello"}}}}}
+	respReq, err := protocol.GeminiToResponses(gReq, protocol.ResponsesOptions{
+		TranslateOptions: protocol.TranslateOptions{Model: config.ModelConfig{ID: "m"}, PromptCache: true, PromptCacheKey: research},
+		OfficialOpenAI:   true,
+	})
+	if err != nil || respReq.PromptCacheKey != research {
+		t.Fatalf("Responses payload cache key = %q err=%v, want %q", respReq.PromptCacheKey, err, research)
+	}
+	codexA := httptest.NewRequest(http.MethodPost, "https://example.test", nil)
+	codexB := httptest.NewRequest(http.MethodPost, "https://example.test", nil)
+	auth.ApplyCodexHeaders(codexA, "account", research)
+	auth.ApplyCodexHeaders(codexB, "account", browser)
+	if codexA.Header.Get("session_id") != research || codexB.Header.Get("session_id") != browser || codexA.Header.Get("session_id") == codexB.Header.Get("session_id") {
+		t.Fatalf("Codex session IDs do not follow mode-partitioned keys: %q %q", codexA.Header.Get("session_id"), codexB.Header.Get("session_id"))
 	}
 }

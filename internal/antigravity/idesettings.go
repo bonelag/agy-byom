@@ -118,7 +118,7 @@ func GetIDESyncStatus(cfg config.Config) IDESyncStatus {
 	st.SettingsExists = true
 	doc, err := parseIDESettings(raw)
 	if err != nil {
-		st.Note = "settings.json is not plain JSON (comments/trailing commas?); agy-byom will not modify it automatically"
+		st.Note = "settings.json could not be parsed as JSON/JSONC; agy-byom will not modify it automatically"
 		return st
 	}
 	st.InSync = ideDocInSync(doc, base)
@@ -285,7 +285,7 @@ func applyIDESettings(cfg config.Config) (bool, error) {
 		if cur, _ := env["GEMINI_API_KEY"].(string); cur == "" || cur == ideLocalAPIKey {
 			env["GEMINI_API_KEY"] = ideLocalAPIKey
 		}
-		if cur, _ := env["GOOGLE_GEMINI_BASE_URL"].(string); cur == "" || strings.HasPrefix(cur, "http://127.0.0.1:") || strings.HasPrefix(cur, "http://localhost:") {
+		if cur, _ := env["GOOGLE_GEMINI_BASE_URL"].(string); cur == "" || isLocalGatewayURL(cur, base) {
 			env["GOOGLE_GEMINI_BASE_URL"] = base
 		}
 		if cfgDir, err := config.DefaultConfigDir(); err == nil {
@@ -301,7 +301,7 @@ func applyIDESettings(cfg config.Config) (bool, error) {
 		if k, _ := env["GEMINI_API_KEY"].(string); k == ideLocalAPIKey {
 			delete(env, "GEMINI_API_KEY")
 		}
-		if u, _ := env["GOOGLE_GEMINI_BASE_URL"].(string); strings.HasPrefix(u, "http://127.0.0.1:") || strings.HasPrefix(u, "http://localhost:") {
+		if u, _ := env["GOOGLE_GEMINI_BASE_URL"].(string); isLocalGatewayURL(u, base) {
 			delete(env, "GOOGLE_GEMINI_BASE_URL")
 		}
 		if c, _ := env["SSL_CERT_FILE"].(string); isAGYByomCABundle(c) {
@@ -343,7 +343,8 @@ func removeIDESettings(cfg config.Config) error {
 		return nil
 	}
 
-	if url, _ := doc[ideCloudCodeURLKey].(string); strings.HasPrefix(url, "http://127.0.0.1:") || strings.HasPrefix(url, "http://localhost:") {
+	base := EndpointBase(cfg)
+	if url, _ := doc[ideCloudCodeURLKey].(string); isLocalGatewayURL(url, base) {
 		delete(doc, ideCloudCodeURLKey)
 		// Only revert disableOneLS when we are the reason it was set (i.e. the
 		// gateway cloudCodeUrl is being removed in the same pass).
@@ -355,7 +356,7 @@ func removeIDESettings(cfg config.Config) error {
 		if k, _ := env["GEMINI_API_KEY"].(string); k == ideLocalAPIKey {
 			delete(env, "GEMINI_API_KEY")
 		}
-		if u, _ := env["GOOGLE_GEMINI_BASE_URL"].(string); strings.HasPrefix(u, "http://127.0.0.1:") || strings.HasPrefix(u, "http://localhost:") {
+		if u, _ := env["GOOGLE_GEMINI_BASE_URL"].(string); isLocalGatewayURL(u, base) {
 			delete(env, "GOOGLE_GEMINI_BASE_URL")
 		}
 		if c, _ := env["SSL_CERT_FILE"].(string); isAGYByomCABundle(c) {
@@ -373,4 +374,14 @@ func removeIDESettings(cfg config.Config) error {
 func isAGYByomCABundle(p string) bool {
 	s := filepath.ToSlash(strings.TrimSpace(p))
 	return strings.HasSuffix(s, "/certs/ca-bundle.pem") && strings.Contains(s, "agy-byom")
+}
+
+func isLocalGatewayURL(raw, currentBase string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if currentBase != "" && trimmed == strings.TrimRight(currentBase, "/") {
+		return true
+	}
+	return strings.HasPrefix(trimmed, "http://127.0.0.1:") ||
+		strings.HasPrefix(trimmed, "http://localhost:") ||
+		strings.HasPrefix(trimmed, "http://[::1]:")
 }

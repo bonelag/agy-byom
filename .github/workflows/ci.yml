@@ -11,6 +11,9 @@ permissions:
 jobs:
   test:
     strategy:
+      # Report every OS even when one fails, so a single run proves the
+      # macOS/Windows behaviour instead of cancelling the remaining legs.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -20,6 +23,16 @@ jobs:
         with:
           go-version: "1.26"
           cache: true
+      - name: Check formatting and plugin sync
+        shell: bash
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then
+            echo "gofmt needed:"
+            echo "$out"
+            exit 1
+          fi
+          diff -ru plugin internal/plugin/dist
       - name: Sync embedded plugin
         shell: bash
         run: |
@@ -35,9 +48,14 @@ jobs:
           node --check plugin/sidecars/byom_studio/main.mjs
       - name: Shell syntax
         if: runner.os != 'Windows'
+        shell: bash
         run: |
           bash -n install.sh
           bash -n get.sh
+      - name: Installer checksum regression
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash tests/get_checksum_test.sh
 
   cross-build:
     runs-on: ubuntu-latest

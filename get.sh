@@ -64,8 +64,12 @@ if curl -fsSL --retry 2 -o "${TMP_FILE}" "${BASE_URL}/${ASSET}"; then
     EXPECTED="$(printf '%s\n' "${SUMS}" | awk -v a="${ASSET}" '$2 == a || $2 == "*"a {print $1; exit}')"
     [[ -n "${EXPECTED}" ]] \
       || die "No checksum entry for ${ASSET} in SHA256SUMS.txt — refusing to install an unverified binary. Set AGY_BYOM_SKIP_CHECKSUM=1 to skip verification (not recommended)."
-    ACTUAL="$(sha256sum "${TMP_FILE}" 2>/dev/null | awk '{print $1}')"
-    [[ -z "${ACTUAL}" ]] && ACTUAL="$(shasum -a 256 "${TMP_FILE}" | awk '{print $1}')"
+    # || true: with pipefail, a missing sha256sum (stock macOS) exits 127 and
+    # would abort here before the shasum fallback below; keep the fallback reachable.
+    ACTUAL="$(sha256sum "${TMP_FILE}" 2>/dev/null | awk '{print $1}' || true)"
+    [[ -z "${ACTUAL}" ]] && ACTUAL="$(shasum -a 256 "${TMP_FILE}" 2>/dev/null | awk '{print $1}' || true)"
+    [[ -n "${ACTUAL}" ]] \
+      || die "No SHA-256 tool found (need sha256sum or shasum) — refusing to install an unverified binary. Set AGY_BYOM_SKIP_CHECKSUM=1 to skip verification (not recommended)."
     [[ "${ACTUAL}" == "${EXPECTED}" ]] || die "Checksum mismatch for ${ASSET} — aborting."
     say "✓ Checksum verified"
   fi
@@ -83,7 +87,13 @@ else
   else
     git clone --depth 1 "https://github.com/${REPO}.git" "${SRC_DIR}"
   fi
-  (cd "${SRC_DIR}" && go build -trimpath -ldflags="-s -w" -o "${BIN_PATH}" ./cmd/agy-byom)
+  (
+    cd "${SRC_DIR}"
+    rm -rf internal/plugin/dist
+    mkdir -p internal/plugin/dist
+    cp -r plugin/. internal/plugin/dist/
+    go build -trimpath -ldflags="-s -w" -o "${BIN_PATH}" ./cmd/agy-byom
+  )
   chmod 755 "${BIN_PATH}"
   say "✓ Built from source: ${BIN_PATH}"
 fi

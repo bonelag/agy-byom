@@ -44,13 +44,6 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Support explicit variant effort encoded as "<model>@<effort>" (e.g. "qwen4-max@high")
-	explicitEffort := ""
-	if at := strings.LastIndex(requestedModel, "@"); at > 0 && at < len(requestedModel)-1 {
-		explicitEffort = strings.ToLower(strings.TrimSpace(requestedModel[at+1:]))
-		requestedModel = strings.TrimSpace(requestedModel[:at])
-	}
-
 	// Read bounded body (32MB max for multimodal image/video uploads)
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
 	if err != nil {
@@ -59,11 +52,16 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := s.store.Get()
-	if shouldPassthroughGemini(r, cfg, requestedModel) {
+	index := router.NewModelIndex(cfg)
+	// Support explicit variant effort encoded as "<model>@<effort>" (e.g.
+	// "qwen4-max@high"). A literal configured model ID containing '@' wins
+	// over suffix stripping so IDs like "foo@bar" stay routable.
+	requestedModel, explicitEffort := splitModelEffortSuffixWithIndex(index, requestedModel)
+	if shouldPassthroughGeminiWithIndex(r, index, requestedModel) {
 		s.handleGeminiUpstreamPassthrough(w, r, rawBody)
 		return
 	}
-	if shouldRejectUnmappedNativeGemini(r, cfg, requestedModel) {
+	if shouldRejectUnmappedNativeGeminiWithIndex(r, index, requestedModel) {
 		writeGeminiError(w, http.StatusNotFound, fmt.Sprintf("unmapped Gemini model %q cannot be routed with the local BYOM credential; choose a configured BYOM model or provide a real Google credential", requestedModel))
 		return
 	}
@@ -85,20 +83,33 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 
 	release, err := s.guard.Acquire()
 	if err != nil {
-		writeGeminiError(w, http.StatusTooManyRequests, err.Error())
+		// Local guardrail rejections look identical to upstream quota 429s
+		// otherwise; tag them so debug output is unambiguous.
+		w.Header().Set("Retry-After", "5")
+		writeGeminiError(w, http.StatusTooManyRequests, "[agy-byom local guardrail] "+err.Error())
 		return
 	}
 	defer release()
 
 	sig := protocol.ExtractRequestSignals(&gReq)
-	plan, err := router.Resolve(cfg, requestedModel, sig, s.guard)
+	subagentMode := router.NormalizeSubagentMode(sig.SubagentMode)
+	plan, err := router.ResolveWithIndex(cfg, index, requestedModel, sig, s.guard)
 	if err != nil {
 		writeGeminiError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	// Apply explicit @effort from model picker unless background-guard already lowered it
-	if explicitEffort != "" && plan.Primary.EffortOverride == "" {
-		plan.Primary.EffortOverride = explicitEffort
+	// Apply explicit @effort from model picker unless background-guard already
+	// lowered it or an explicit subagent route owns the request; carry it onto
+	// reasoning fallbacks too so a failover keeps the effort picked in the catalog.
+	if explicitEffort != "" && plan.Primary.Reason != "background-guard" && !strings.HasPrefix(plan.Primary.Reason, "subagent:") {
+		if plan.Primary.EffortOverride == "" {
+			plan.Primary.EffortOverride = explicitEffort
+		}
+		for i := range plan.Fallbacks {
+			if plan.Fallbacks[i].EffortOverride == "" && plan.Fallbacks[i].Model.Reasoning {
+				plan.Fallbacks[i].EffortOverride = explicitEffort
+			}
+		}
 	}
 
 	isStream := action == "streamGenerateContent"
@@ -116,29 +127,45 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 
 	var lastErr error
 	var lastStatus int
+	var skipped []string
 
 	for attemptIdx, target := range targets {
 		fallbackUsed := attemptIdx > 0
+		if fallbackUsed && !s.guard.AllowProvider(target.Provider.ID) {
+			// Breaker open for this fallback: skip it without counting an
+			// attempt or recording a failure. The primary (attemptIdx 0) is
+			// never skipped: the router already decided it, including the
+			// all-breakers-open case. AllowProvider grants a half-open probe
+			// slot only when it returns true, and every allowed target below
+			// records a terminal outcome (Success/Failure/Neutral) that
+			// releases the slot, so the check cannot leak a probe.
+			skipped = append(skipped, target.Ref)
+			continue
+		}
 		var statusCode int
 		var ttftMs int64
 		var usage protocol.UsageSnapshot
 		var callErr error
 		var accountID string
+		approxIn := sig.ApproxInputTokens
+		var actualEffort string
 		switch target.Provider.API {
 		case "openai-compatible":
-			statusCode, ttftMs, usage, callErr = s.executeOpenAITarget(r.Context(), w, cfg, &gReq, target, isStream, wantSSE)
+			statusCode, ttftMs, usage, callErr = s.executeOpenAITarget(r.Context(), w, cfg, &gReq, target, isStream, wantSSE, &actualEffort, approxIn)
 		case "openai-responses":
-			statusCode, ttftMs, usage, accountID, callErr = s.executeResponsesTarget(r.Context(), w, cfg, &gReq, target, isStream, wantSSE)
+			statusCode, ttftMs, usage, accountID, callErr = s.executeResponsesTargetWithEffort(r.Context(), w, cfg, &gReq, target, isStream, wantSSE, &actualEffort, approxIn)
 		case "kiro":
-			statusCode, ttftMs, usage, callErr = s.executeKiroTarget(r.Context(), w, &gReq, target, isStream, wantSSE)
+			statusCode, ttftMs, usage, callErr = s.executeKiroTarget(r.Context(), w, &gReq, target, isStream, wantSSE, &actualEffort, approxIn)
 		default:
-			statusCode, ttftMs, usage, callErr = s.executeAnthropicTarget(r.Context(), w, cfg, &gReq, target, isStream, wantSSE)
+			statusCode, ttftMs, usage, callErr = s.executeAnthropicTarget(r.Context(), w, cfg, &gReq, target, isStream, wantSSE, &actualEffort, approxIn)
 		}
 		latencyMs := time.Since(start).Milliseconds()
-
+		routeReason := target.Reason
+		if len(skipped) > 0 {
+			routeReason += " (breaker-skipped: " + strings.Join(skipped, ", ") + ")"
+		}
 		if callErr == nil {
 			s.guard.RecordSuccess(target.Provider.ID)
-			effort := resolveLoggedEffort(&gReq, target)
 			s.telemetry.Record(telemetry.RequestEvent{
 				ID:                reqID,
 				Timestamp:         time.Now().UTC(),
@@ -147,8 +174,9 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 				AccountID:         accountID,
 				ModelID:           target.Model.ID,
 				ModelRef:          target.Ref,
-				RouteReason:       target.Reason,
-				Effort:            effort,
+				RouteReason:       routeReason,
+				SubagentMode:      subagentMode,
+				Effort:            actualEffort,
 				Stream:            isStream,
 				FallbackUsed:      fallbackUsed,
 				StatusCode:        statusCode,
@@ -170,7 +198,7 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 		lastStatus = statusCode
 
 		if r.Context().Err() == nil && (statusCode == 0 || statusCode >= 500 || statusCode == http.StatusTooManyRequests ||
-			(errors.Is(callErr, errStreamCommitted) && !errors.Is(callErr, context.Canceled))) {
+			(errors.Is(callErr, errStreamCommitted) && !errors.Is(callErr, context.Canceled))) && !isAccountPoolCooldown(target, callErr) {
 			s.guard.RecordFailure(target.Provider.ID, sanitizeTelemetryError(statusCode, safeErr))
 		} else {
 			// Neutral terminal outcomes (non-retryable 4xx, client cancellation):
@@ -191,7 +219,9 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 			AccountID:      accountID,
 			ModelID:        target.Model.ID,
 			ModelRef:       target.Ref,
-			RouteReason:    target.Reason,
+			RouteReason:    routeReason,
+			SubagentMode:   subagentMode,
+			Effort:         actualEffort,
 			Stream:         isStream,
 			FallbackUsed:   fallbackUsed,
 			StatusCode:     recordedStatus,
@@ -216,10 +246,87 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 	if lastErr != nil {
 		msg = lastErr.Error()
 	}
+	if len(skipped) > 0 {
+		msg += " (skipped, breaker open: " + strings.Join(skipped, ", ") + ")"
+	}
 	writeGeminiError(w, lastStatus, msg)
 }
 
 var errStreamCommitted = errors.New("stream already committed to client")
+
+// isAccountPoolCooldown reports whether a ChatGPT account-pool failure is an
+// account cooldown (pool exhausted, or every account 429/usage-limited) rather
+// than a provider fault. The account pool already tracks per-account cooldown
+// timers; tripping the provider circuit breaker on top would keep rejecting
+// requests long after the accounts recover (and `chatgpt reset-cooldown`
+// cannot clear the breaker).
+func isAccountPoolCooldown(target router.ResolvedTarget, err error) bool {
+	if target.Provider.AuthType != "chatgpt-oauth" {
+		return false
+	}
+	var pe *auth.PoolExhaustedError
+	if errors.As(err, &pe) {
+		return true
+	}
+	var af *accountUpstreamFailure
+	return errors.As(err, &af) && af.Status == http.StatusTooManyRequests
+}
+
+// splitModelEffortSuffix separates "<model>@<effort>" picker variants from
+// literal model IDs. A configured literal ID containing '@' is never split;
+// otherwise the suffix is treated as an effort override only when it names a
+// known reasoning effort level.
+func splitModelEffortSuffix(cfg config.Config, requestedModel string) (model, effort string) {
+	return splitModelEffortSuffixWithIndex(router.NewModelIndex(cfg), requestedModel)
+}
+
+func splitModelEffortSuffixWithIndex(index *router.ModelIndex, requestedModel string) (model, effort string) {
+	model = strings.TrimSpace(requestedModel)
+	at := strings.LastIndex(model, "@")
+	if at <= 0 || at >= len(model)-1 {
+		return model, ""
+	}
+	if _, ok := index.ResolveExplicit(model); ok {
+		return model, ""
+	}
+	suffix := strings.ToLower(strings.TrimSpace(model[at+1:]))
+	switch suffix {
+	case "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
+		head := strings.TrimSpace(model[:at])
+		if target, ok := splitBYOMEffortMarker(head); ok {
+			_, headConfigured := index.ResolveExplicit(head)
+			_, targetConfigured := index.ResolveExplicit(target)
+			if !headConfigured && targetConfigured {
+				return target, suffix
+			}
+		}
+		return head, suffix
+	}
+	return model, ""
+}
+
+// splitBYOMEffortMarker recognizes only the private marker syntax emitted for
+// collision-safe catalog URLs. Literal configured IDs continue to win first.
+func splitBYOMEffortMarker(head string) (string, bool) {
+	const marker = "@~byom"
+	at := strings.LastIndex(head, marker)
+	if at < 0 {
+		return "", false
+	}
+	tail := head[at+len(marker):]
+	if tail == "" {
+		return head[:at], true
+	}
+	if len(tail) < 2 || tail[0] != '-' {
+		return "", false
+	}
+	for i := 1; i < len(tail); i++ {
+		if tail[i] < '0' || tail[i] > '9' {
+			return "", false
+		}
+	}
+	return head[:at], true
+}
 
 func (s *Server) executeAnthropicTarget(
 	ctx context.Context,
@@ -229,16 +336,26 @@ func (s *Server) executeAnthropicTarget(
 	target router.ResolvedTarget,
 	isStream bool,
 	wantSSE bool,
+	actualEffort *string,
+	approxTokens ...int,
 ) (int, int64, protocol.UsageSnapshot, error) {
+	var approxInputTokens int
+	if len(approxTokens) > 0 {
+		approxInputTokens = approxTokens[0]
+	}
 	aReq, err := protocol.GeminiToAnthropic(gReq, protocol.TranslateOptions{
-		Model:          target.Model,
-		Stream:         isStream,
-		EffortOverride: target.EffortOverride,
-		PromptCache:    cfg.Routing.PromptCacheControl,
-		SkipCache:      target.Reason == "background-guard",
+		Model:             target.Model,
+		Stream:            isStream,
+		EffortOverride:    target.EffortOverride,
+		PromptCache:       cfg.Routing.PromptCacheControl,
+		SkipCache:         target.Reason == "background-guard",
+		ApproxInputTokens: approxInputTokens,
 	})
 	if err != nil {
 		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
+	}
+	if actualEffort != nil {
+		*actualEffort = anthropicWireEffort(aReq)
 	}
 
 	payload, err := json.Marshal(aReq)
@@ -308,7 +425,7 @@ func (s *Server) executeAnthropicTarget(
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&aResp); err != nil {
 			return http.StatusBadGateway, ttft, protocol.UsageSnapshot{}, fmt.Errorf("decode upstream unary response: %w", err)
 		}
-		gResp, usage := protocol.AnthropicUnaryToGemini(&aResp, target.Ref)
+		gResp, usage := protocol.AnthropicUnaryToGemini(&aResp, target.Ref, protocol.NewToolResponseContext(gReq))
 		w.Header().Set("X-BYOM-Provider", target.Provider.ID)
 		w.Header().Set("X-BYOM-Model", target.Model.ID)
 		w.Header().Set("X-BYOM-Route", target.Reason)
@@ -366,7 +483,7 @@ func (s *Server) executeAnthropicTarget(
 			flusher.Flush()
 		}
 		return nil
-	})
+	}, protocol.NewToolResponseContext(gReq))
 
 	if !wantSSE && streamErr == nil {
 		_, _ = io.WriteString(w, "]")
@@ -490,14 +607,24 @@ func (s *Server) executeOpenAITarget(
 	target router.ResolvedTarget,
 	isStream bool,
 	wantSSE bool,
+	actualEffort *string,
+	approxTokens ...int,
 ) (int, int64, protocol.UsageSnapshot, error) {
+	var approxInputTokens int
+	if len(approxTokens) > 0 {
+		approxInputTokens = approxTokens[0]
+	}
 	oReq, err := protocol.GeminiToOpenAI(gReq, protocol.TranslateOptions{
-		Model:          target.Model,
-		Stream:         isStream,
-		EffortOverride: target.EffortOverride,
+		Model:             target.Model,
+		Stream:            isStream,
+		EffortOverride:    target.EffortOverride,
+		ApproxInputTokens: approxInputTokens,
 	})
 	if err != nil {
 		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
+	}
+	if actualEffort != nil {
+		*actualEffort = strings.ToLower(strings.TrimSpace(oReq.ReasoningEffort))
 	}
 	payload, err := json.Marshal(oReq)
 	if err != nil {
@@ -567,7 +694,7 @@ func (s *Server) executeOpenAITarget(
 		if err := protocol.ValidateOpenAIUnary(&oResp); err != nil {
 			return http.StatusBadGateway, ttft, protocol.UsageSnapshot{}, err
 		}
-		gResp, usage := protocol.OpenAIUnaryToGemini(&oResp, target.Ref)
+		gResp, usage := protocol.OpenAIUnaryToGemini(&oResp, target.Ref, protocol.NewToolResponseContext(gReq))
 		w.Header().Set("X-BYOM-Provider", target.Provider.ID)
 		w.Header().Set("X-BYOM-Model", target.Model.ID)
 		w.Header().Set("X-BYOM-Route", target.Reason)
@@ -576,7 +703,7 @@ func (s *Server) executeOpenAITarget(
 	}
 
 	return s.writeGeminiStreamResponse(w, reqStart, wantSSE, target, func(emit func(*protocol.GeminiResponse) error) (protocol.UsageSnapshot, error) {
-		return protocol.StreamOpenAIToGemini(resp.Body, target.Ref, emit)
+		return protocol.StreamOpenAIToGemini(resp.Body, target.Ref, emit, protocol.NewToolResponseContext(gReq))
 	})
 }
 
@@ -599,9 +726,22 @@ func isOfficialOpenAIBase(baseURL string) bool {
 	return strings.EqualFold(u.Host, "api.openai.com")
 }
 
-func derivePromptCacheKey(providerID, modelID string) string {
-	sum := sha256.Sum256([]byte(providerID + ":" + modelID))
+func derivePromptCacheKey(providerID, modelID, subagentMode string) string {
+	identity := providerID + ":" + modelID
+	if mode := router.NormalizeSubagentMode(subagentMode); mode != "" {
+		identity += ":subagent:" + mode
+	}
+	sum := sha256.Sum256([]byte(identity))
 	return "agy-byom-" + hex.EncodeToString(sum[:8])
+}
+
+func shouldClampResponsesEffort(reason string) bool {
+	switch reason {
+	case "fallback", "breaker-failover", "background-guard", "multimodal-reroute", "default":
+		return true
+	default:
+		return strings.HasPrefix(reason, "tier:")
+	}
 }
 
 func (s *Server) executeResponsesTarget(
@@ -612,9 +752,30 @@ func (s *Server) executeResponsesTarget(
 	target router.ResolvedTarget,
 	isStream bool,
 	wantSSE bool,
+	approxTokens ...int,
+) (int, int64, protocol.UsageSnapshot, string, string, error) {
+	var actualEffort string
+	status, ttft, usage, accountID, err := s.executeResponsesTargetWithEffort(ctx, w, cfg, gReq, target, isStream, wantSSE, &actualEffort, approxTokens...)
+	return status, ttft, usage, accountID, actualEffort, err
+}
+
+func (s *Server) executeResponsesTargetWithEffort(
+	ctx context.Context,
+	w http.ResponseWriter,
+	cfg config.Config,
+	gReq *protocol.GeminiRequest,
+	target router.ResolvedTarget,
+	isStream bool,
+	wantSSE bool,
+	actualEffort *string,
+	approxTokens ...int,
 ) (int, int64, protocol.UsageSnapshot, string, error) {
+	var approxInputTokens int
+	if len(approxTokens) > 0 {
+		approxInputTokens = approxTokens[0]
+	}
 	if target.Provider.AuthType != "chatgpt-oauth" {
-		status, ttft, usage, err := s.executeResponsesOnce(ctx, w, cfg, gReq, target, isStream, wantSSE, auth.TokenInfo{}, false)
+		status, ttft, usage, err := s.executeResponsesOnce(ctx, w, cfg, gReq, target, isStream, wantSSE, auth.TokenInfo{}, false, approxInputTokens, actualEffort)
 		return status, ttft, usage, "", err
 	}
 
@@ -642,7 +803,7 @@ func (s *Server) executeResponsesTarget(
 			}
 			return http.StatusUnauthorized, 0, protocol.UsageSnapshot{}, "", terr
 		}
-		status, ttft, usage, err := s.executeResponsesOnce(ctx, w, cfg, gReq, target, isStream, wantSSE, ti, true)
+		status, ttft, usage, err := s.executeResponsesOnce(ctx, w, cfg, gReq, target, isStream, wantSSE, ti, true, approxInputTokens, actualEffort)
 		if err == nil {
 			s.siwc.MarkAccountSuccess(ti.Account.ID, target.Model.ID)
 			return status, ttft, usage, ti.Account.ID, nil
@@ -698,8 +859,15 @@ func (s *Server) executeResponsesOnce(
 	wantSSE bool,
 	ti auth.TokenInfo,
 	isSIWC bool,
+	approxInputTokens int,
+	actualEffort *string,
 ) (int, int64, protocol.UsageSnapshot, error) {
 	officialOpenAI := isSIWC || isOfficialOpenAIBase(target.Provider.BaseURL)
+	subagentMode := ""
+	if cfg.Routing.SubagentRoutingActive() {
+		subagentMode = router.NormalizeSubagentMode(target.SubagentMode)
+	}
+	promptCacheKey := derivePromptCacheKey(target.Provider.ID, target.Model.ID, subagentMode)
 
 	prov := target.Provider
 	// The account's auth mode decides both the request dialect (Codex
@@ -716,19 +884,27 @@ func (s *Server) executeResponsesOnce(
 	// full usage + encrypted reasoning on response.completed.
 	rReq, err := protocol.GeminiToResponses(gReq, protocol.ResponsesOptions{
 		TranslateOptions: protocol.TranslateOptions{
-			Model:          target.Model,
-			Stream:         isStream,
-			EffortOverride: target.EffortOverride,
-			PromptCache:    cfg.Routing.PromptCacheControl,
-			SkipCache:      target.Reason == "background-guard",
-			PromptCacheKey: derivePromptCacheKey(target.Provider.ID, target.Model.ID),
+			Model:             target.Model,
+			Stream:            isStream,
+			EffortOverride:    target.EffortOverride,
+			PromptCache:       cfg.Routing.PromptCacheControl,
+			SkipCache:         target.Reason == "background-guard",
+			PromptCacheKey:    promptCacheKey,
+			ApproxInputTokens: approxInputTokens,
 		},
-		OfficialOpenAI: officialOpenAI,
-		Subscription:   isSIWC && !isCodex,
-		CodexBackend:   isCodex,
+		OfficialOpenAI:   officialOpenAI,
+		Subscription:     isSIWC && !isCodex,
+		CodexBackend:     isCodex,
+		ClampToSupported: shouldClampResponsesEffort(target.Reason),
 	})
 	if err != nil {
 		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
+	}
+	if actualEffort != nil {
+		*actualEffort = ""
+		if rReq.Reasoning != nil {
+			*actualEffort = strings.ToLower(strings.TrimSpace(rReq.Reasoning.Effort))
+		}
 	}
 	payload, err := json.Marshal(rReq)
 	if err != nil {
@@ -769,7 +945,7 @@ func (s *Server) executeResponsesOnce(
 			httpReq.Header.Set("Accept", "text/event-stream")
 		}
 		if isCodex {
-			auth.ApplyCodexHeaders(httpReq, codexAccountID, derivePromptCacheKey(target.Provider.ID, target.Model.ID))
+			auth.ApplyCodexHeaders(httpReq, codexAccountID, promptCacheKey)
 		}
 		applyProviderAuth(httpReq, prov)
 
@@ -834,10 +1010,6 @@ func (s *Server) executeResponsesOnce(
 		return resp.StatusCode, 0, protocol.UsageSnapshot{}, fmt.Errorf("upstream %s HTTP %d: %s", target.Provider.ID, resp.StatusCode, msg)
 	}
 
-	if isSIWC {
-		w.Header().Set("X-BYOM-Account", ti.Account.ID)
-	}
-
 	if !isStream {
 		ttft := time.Since(reqStart).Milliseconds()
 		var rResp *protocol.ResponsesObject
@@ -855,9 +1027,12 @@ func (s *Server) executeResponsesOnce(
 			}
 			rResp = &obj
 		}
-		gResp, usage, cerr := protocol.ResponsesUnaryToGemini(rResp, target.Ref, officialOpenAI)
+		gResp, usage, cerr := protocol.ResponsesUnaryToGemini(rResp, target.Ref, officialOpenAI, protocol.NewToolResponseContext(gReq))
 		if cerr != nil {
 			return http.StatusBadGateway, ttft, usage, cerr
+		}
+		if isSIWC {
+			w.Header().Set("X-BYOM-Account", ti.Account.ID)
 		}
 		w.Header().Set("X-BYOM-Provider", target.Provider.ID)
 		w.Header().Set("X-BYOM-Model", target.Model.ID)
@@ -866,9 +1041,13 @@ func (s *Server) executeResponsesOnce(
 		return http.StatusOK, ttft, usage, nil
 	}
 
-	return s.writeGeminiStreamResponse(w, reqStart, wantSSE, target, func(emit func(*protocol.GeminiResponse) error) (protocol.UsageSnapshot, error) {
-		return protocol.StreamResponsesToGemini(resp.Body, target.Ref, officialOpenAI, emit)
+	if isSIWC {
+		w.Header().Set("X-BYOM-Account", ti.Account.ID)
+	}
+	status, ttft, usage, err := s.writeGeminiStreamResponse(w, reqStart, wantSSE, target, func(emit func(*protocol.GeminiResponse) error) (protocol.UsageSnapshot, error) {
+		return protocol.StreamResponsesToGemini(resp.Body, target.Ref, officialOpenAI, emit, protocol.NewToolResponseContext(gReq))
 	})
+	return status, ttft, usage, err
 }
 
 func (s *Server) writeGeminiStreamResponse(
@@ -879,28 +1058,34 @@ func (s *Server) writeGeminiStreamResponse(
 	run func(emit func(*protocol.GeminiResponse) error) (protocol.UsageSnapshot, error),
 ) (int, int64, protocol.UsageSnapshot, error) {
 	flusher, _ := w.(http.Flusher)
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-BYOM-Provider", target.Provider.ID)
-	w.Header().Set("X-BYOM-Model", target.Model.ID)
-	w.Header().Set("X-BYOM-Route", target.Reason)
-	if wantSSE {
-		w.Header().Set("Content-Type", "text/event-stream")
-	} else {
-		w.Header().Set("Content-Type", "application/json")
-	}
-	w.WriteHeader(http.StatusOK)
-
 	var firstChunk bool
 	var ttftMs int64
 	var arrayStarted bool
-	if !wantSSE {
-		_, _ = io.WriteString(w, "[")
+	commit := func() {
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-BYOM-Provider", target.Provider.ID)
+		w.Header().Set("X-BYOM-Model", target.Model.ID)
+		w.Header().Set("X-BYOM-Route", target.Reason)
+		if wantSSE {
+			w.Header().Set("Content-Type", "text/event-stream")
+		} else {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		w.WriteHeader(http.StatusOK)
+		if !wantSSE {
+			_, _ = io.WriteString(w, "[")
+		}
 	}
 	usage, streamErr := run(func(chunk *protocol.GeminiResponse) error {
 		if !firstChunk {
 			firstChunk = true
 			ttftMs = time.Since(reqStart).Milliseconds()
+			// Nothing may be written to the client before the first chunk:
+			// a stream that dies before producing anything (empty/garbage
+			// upstream SSE) must stay uncommitted so the proxy loop can
+			// record the failure and try the next fallback target.
+			commit()
 		}
 		b, err := json.Marshal(chunk)
 		if err != nil {
@@ -926,6 +1111,12 @@ func (s *Server) writeGeminiStreamResponse(
 		}
 		return nil
 	})
+	if streamErr == nil && !firstChunk {
+		// A translator that succeeds without emitting anything must still
+		// produce a well-formed response (headers plus an empty JSON array
+		// or an empty event stream), exactly as before the deferred commit.
+		commit()
+	}
 	if !wantSSE && streamErr == nil {
 		_, _ = io.WriteString(w, "]")
 		if flusher != nil {
@@ -933,6 +1124,14 @@ func (s *Server) writeGeminiStreamResponse(
 		}
 	}
 	if streamErr != nil {
+		if !firstChunk {
+			// Failed before any client bytes were written: report the
+			// failure without errStreamCommitted so fallback stays possible,
+			// and drop the account header staged for this attempt so it
+			// cannot leak onto a later fallback's response.
+			w.Header().Del("X-BYOM-Account")
+			return http.StatusBadGateway, ttftMs, usage, streamErr
+		}
 		return http.StatusOK, ttftMs, usage, fmt.Errorf("%w: %v", errStreamCommitted, streamErr)
 	}
 	return http.StatusOK, ttftMs, usage, nil
@@ -993,8 +1192,12 @@ func sanitizeTelemetryError(statusCode int, safeErr string) string {
 }
 
 func shouldRejectUnmappedNativeGemini(r *http.Request, cfg config.Config, requestedModel string) bool {
+	return shouldRejectUnmappedNativeGeminiWithIndex(r, router.NewModelIndex(cfg), requestedModel)
+}
+
+func shouldRejectUnmappedNativeGeminiWithIndex(r *http.Request, index *router.ModelIndex, requestedModel string) bool {
 	model := strings.ToLower(strings.TrimSpace(requestedModel))
-	if !strings.HasPrefix(model, "gemini-") || router.IsExplicitlyConfiguredModel(cfg, requestedModel) {
+	if !strings.HasPrefix(model, "gemini-") || index.IsExplicitlyConfigured(requestedModel) {
 		return false
 	}
 	if strings.TrimSpace(r.Header.Get("x-goog-api-key")) == "agy-byom-local" ||
@@ -1007,7 +1210,11 @@ func shouldRejectUnmappedNativeGemini(r *http.Request, cfg config.Config, reques
 }
 
 func shouldPassthroughGemini(r *http.Request, cfg config.Config, requestedModel string) bool {
-	if router.IsExplicitlyConfiguredModel(cfg, requestedModel) {
+	return shouldPassthroughGeminiWithIndex(r, router.NewModelIndex(cfg), requestedModel)
+}
+
+func shouldPassthroughGeminiWithIndex(r *http.Request, index *router.ModelIndex, requestedModel string) bool {
+	if index.IsExplicitlyConfigured(requestedModel) {
 		return false
 	}
 	if key := strings.TrimSpace(r.Header.Get("x-goog-api-key")); key != "" && key != "agy-byom-local" {
@@ -1024,6 +1231,21 @@ func shouldPassthroughGemini(r *http.Request, cfg config.Config, requestedModel 
 		}
 	}
 	return false
+}
+
+func anthropicWireEffort(req *protocol.AnthropicRequest) string {
+	if req == nil || req.Thinking == nil || strings.EqualFold(req.Thinking.Type, "disabled") {
+		return ""
+	}
+	if req.OutputConfig != nil {
+		if effort := strings.ToLower(strings.TrimSpace(req.OutputConfig.Effort)); effort != "" {
+			return effort
+		}
+	}
+	if strings.EqualFold(req.Thinking.Type, "enabled") && req.Thinking.BudgetTokens > 0 {
+		return fmt.Sprintf("budget-%d", req.Thinking.BudgetTokens)
+	}
+	return ""
 }
 
 func (s *Server) handleGeminiUpstreamPassthrough(w http.ResponseWriter, r *http.Request, rawBody []byte) {
@@ -1092,19 +1314,4 @@ func newRequestID() string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
 	return "req_" + hex.EncodeToString(b[:])
-}
-
-func resolveLoggedEffort(gReq *protocol.GeminiRequest, target router.ResolvedTarget) string {
-	if target.EffortOverride != "" {
-		return target.EffortOverride
-	}
-	if gReq != nil && gReq.GenerationConfig != nil && gReq.GenerationConfig.ThinkingConfig != nil {
-		if lvl := strings.ToLower(strings.TrimSpace(gReq.GenerationConfig.ThinkingConfig.ThinkingLevel)); lvl != "" {
-			return lvl
-		}
-	}
-	if target.Model.Thinking.DefaultLevel != "" {
-		return target.Model.Thinking.DefaultLevel
-	}
-	return "high"
 }

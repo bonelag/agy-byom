@@ -122,7 +122,7 @@ func TestResponsesCodexUnaryOverSSE(t *testing.T) {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	rec := httptest.NewRecorder()
-	status, _, usage, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), gReq, codexTestTarget(srv), false, false)
+	status, _, usage, _, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), gReq, codexTestTarget(srv), false, false)
 	if err != nil || status != http.StatusOK {
 		t.Fatalf("unary codex: status=%d err=%v body=%s", status, err, rec.Body.String())
 	}
@@ -181,7 +181,7 @@ func TestResponsesCodexStreaming(t *testing.T) {
 	gReq := &protocol.GeminiRequest{}
 	_ = json.Unmarshal([]byte(siwcTestBody), gReq)
 	rec := httptest.NewRecorder()
-	status, _, _, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), gReq, codexTestTarget(srv), true, true)
+	status, _, _, _, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), gReq, codexTestTarget(srv), true, true)
 	if err != nil || status != http.StatusOK {
 		t.Fatalf("stream codex: status=%d err=%v", status, err)
 	}
@@ -214,7 +214,7 @@ func TestResponsesCodexRefreshOn401(t *testing.T) {
 	gReq := &protocol.GeminiRequest{}
 	_ = json.Unmarshal([]byte(siwcTestBody), gReq)
 	rec := httptest.NewRecorder()
-	status, _, _, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), gReq, codexTestTarget(srv), false, false)
+	status, _, _, _, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), gReq, codexTestTarget(srv), false, false)
 	if err != nil || status != http.StatusOK {
 		t.Fatalf("401 refresh: status=%d err=%v", status, err)
 	}

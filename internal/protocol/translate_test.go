@@ -490,3 +490,347 @@ func TestThoughtSignatureRoundTrip(t *testing.T) {
 		t.Fatalf("OpenAI Responses replay sig should strip for Anthropic, got %q", got)
 	}
 }
+
+func TestGeminiToAnthropicDegradesInlineVideoToTextNote(t *testing.T) {
+	req := &GeminiRequest{
+		Contents: []GeminiContent{{
+			Role: "user",
+			Parts: []GeminiPart{
+				{Text: "What happens here?"},
+				{InlineData: &GeminiInlineData{MimeType: "video/mp4", Data: "AAAA"}},
+			},
+		}},
+	}
+	out, err := GeminiToAnthropic(req, TranslateOptions{
+		Model: config.ModelConfig{ID: "claude-sonnet-4-6", MaxTokens: 4096},
+	})
+	if err != nil {
+		t.Fatalf("GeminiToAnthropic: %v", err)
+	}
+	if len(out.Messages) != 1 || len(out.Messages[0].Content) != 2 {
+		t.Fatalf("unexpected message structure: %+v", out.Messages)
+	}
+	vidBlock := out.Messages[0].Content[1]
+	if vidBlock.Type != "text" || !strings.Contains(vidBlock.Text, "video/mp4") {
+		t.Fatalf("expected video InlineData degraded to text note, got %+v", vidBlock)
+	}
+}
+
+func TestStreamAnthropicToGeminiEmptyOrCorruptFails(t *testing.T) {
+	cases := []struct {
+		name string
+		sse  string
+	}{
+		{name: "empty", sse: ""},
+		{name: "comments and ping only", sse: ": keepalive\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\n"},
+		{name: "malformed only", sse: "event: content_block_delta\ndata: {not json\n\ndata: [DONE]\n\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var chunks int
+			_, err := StreamAnthropicToGemini(strings.NewReader(tc.sse), "minimax/MiniMax-M3.1-Flash", func(c *GeminiResponse) error {
+				chunks++
+				return nil
+			})
+			if err == nil {
+				t.Fatalf("expected error for stream without valid SSE events, got nil (chunks=%d)", chunks)
+			}
+			if chunks != 0 {
+				t.Fatalf("expected 0 chunks emitted, got %d", chunks)
+			}
+		})
+	}
+}
+
+// ---- outgoing tool-call normalization --------------------------------------
+
+// writeFileToolCtx builds a request context declaring write_file (with an
+// explicit string Content) and call_mcp_tool (with an untyped Arguments),
+// plus the conversation artifact directory in the system text.
+func writeFileToolCtx() *ToolResponseContext {
+	return NewToolResponseContext(&GeminiRequest{
+		SystemInstruction: &GeminiContent{Parts: []GeminiPart{{
+			Text: "Artifact Directory Path: /home/dev/.gemini/antigravity/brain/conv-1\n",
+		}}},
+		Tools: []GeminiTool{{FunctionDeclarations: []GeminiFunctionDeclaration{
+			{
+				Name: "write_file",
+				Parameters: objSchema(map[string]any{
+					"Path":    map[string]any{"type": "string"},
+					"Content": map[string]any{"type": "string"},
+				}),
+			},
+			{
+				Name: "call_mcp_tool",
+				Parameters: objSchema(map[string]any{
+					"Arguments": map[string]any{},
+				}),
+			},
+		}}},
+	})
+}
+
+func TestAnthropicUnaryToGeminiNormalizesToolArgs(t *testing.T) {
+	resp := &AnthropicResponse{
+		ID:         "msg_norm1",
+		StopReason: "tool_use",
+		Content: []AnthropicContentBlock{
+			{Type: "tool_use", ID: "toolu_1", Name: "write_file", Input: map[string]any{
+				"Path":             "/repo/main.go",
+				"Content":          `{"a":1}`,
+				"ArtifactMetadata": map[string]any{"Summary": "misplaced"},
+			}},
+			{Type: "tool_use", ID: "toolu_2", Name: "write_file", Input: map[string]any{
+				"Path":             "/home/dev/.gemini/antigravity/brain/conv-1/report.md",
+				"Content":          "real artifact",
+				"ArtifactMetadata": map[string]any{"Summary": "genuine"},
+			}},
+		},
+	}
+	g, _ := AnthropicUnaryToGemini(resp, "test/model", writeFileToolCtx())
+	parts := g.Candidates[0].Content.Parts
+	if len(parts) != 2 {
+		t.Fatalf("expected 2 tool parts, got %d", len(parts))
+	}
+	ws := parts[0].FunctionCall
+	if _, has := ws.Args["ArtifactMetadata"]; has {
+		t.Fatalf("workspace write kept ArtifactMetadata: %#v", ws.Args)
+	}
+	if ws.Args["Content"] != `{"a":1}` || ws.Args["Path"] != "/repo/main.go" || ws.ID != "toolu_1" {
+		t.Fatalf("workspace write args mangled: %#v", ws.Args)
+	}
+	art := parts[1].FunctionCall
+	if _, has := art.Args["ArtifactMetadata"]; !has {
+		t.Fatalf("genuine artifact write lost ArtifactMetadata: %#v", art.Args)
+	}
+
+	// Without a context the arguments pass through untouched.
+	g2, _ := AnthropicUnaryToGemini(resp, "test/model")
+	if _, has := g2.Candidates[0].Content.Parts[0].FunctionCall.Args["ArtifactMetadata"]; !has {
+		t.Fatal("nil context must not normalize")
+	}
+}
+
+func TestStreamAnthropicToGeminiNormalizesToolArgs(t *testing.T) {
+	sse := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_norm2","usage":{"input_tokens":5}}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_s1","name":"call_mcp_tool","input":{}}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"ServerName\":\"srv\",\"Arguments\":\"{\\\"Uri\\\":\\\"file:///x\\\"}\"}"}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":0}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+	var calls []*GeminiFunctionCall
+	_, err := StreamAnthropicToGemini(strings.NewReader(sse), "test/model", func(c *GeminiResponse) error {
+		for _, cand := range c.Candidates {
+			if cand.Content == nil {
+				continue
+			}
+			for _, p := range cand.Content.Parts {
+				if p.FunctionCall != nil {
+					calls = append(calls, p.FunctionCall)
+				}
+			}
+		}
+		return nil
+	}, writeFileToolCtx())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 tool call, got %d", len(calls))
+	}
+	m, ok := calls[0].Args["Arguments"].(map[string]any)
+	if !ok || m["Uri"] != "file:///x" {
+		t.Fatalf("stringified Arguments not coerced on stream: %#v", calls[0].Args)
+	}
+}
+
+// ---- shared output-token capping -------------------------------------------
+
+func TestResolveMaxOutputTokens(t *testing.T) {
+	base := config.ModelConfig{ID: "m", DefaultMaxOut: 8192, MaxTokens: 16384, ContextWindow: 0}
+	cases := []struct {
+		name   string
+		model  config.ModelConfig
+		req    *GeminiRequest
+		approx int
+		want   int
+	}{
+		{"default when client omits", base, &GeminiRequest{}, 0, 8192},
+		{"fallback 16384 without default", config.ModelConfig{ID: "m"}, &GeminiRequest{}, 0, 16384},
+		{"client override respected", base, &GeminiRequest{GenerationConfig: &GeminiGenConfig{MaxOutputTokens: 4096}}, 0, 4096},
+		{"oversized parent request clamps to model cap", base, &GeminiRequest{GenerationConfig: &GeminiGenConfig{MaxOutputTokens: 65536}}, 0, 16384},
+		{
+			"context headroom caps output",
+			config.ModelConfig{ID: "m", DefaultMaxOut: 16384, MaxTokens: 32768, ContextWindow: 20000},
+			&GeminiRequest{GenerationConfig: &GeminiGenConfig{MaxOutputTokens: 16384}},
+			18000,
+			1100, // 20000 - 18000 - max(256, 900)
+		},
+		{
+			"headroom never collapses below floor",
+			config.ModelConfig{ID: "m", DefaultMaxOut: 16384, MaxTokens: 32768, ContextWindow: 20000},
+			&GeminiRequest{},
+			19990,
+			1024,
+		},
+		{
+			"floor respects a smaller cap",
+			config.ModelConfig{ID: "m", DefaultMaxOut: 16384, MaxTokens: 512, ContextWindow: 20000},
+			&GeminiRequest{},
+			19990,
+			512,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveMaxOutputTokens(tc.req, TranslateOptions{Model: tc.model, ApproxInputTokens: tc.approx})
+			if got != tc.want {
+				t.Fatalf("resolveMaxOutputTokens = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTranslatorsCapOversizedParentMaxOutputTokens(t *testing.T) {
+	model := config.ModelConfig{ID: "executor", SupportsTools: true, DefaultMaxOut: 8192, MaxTokens: 16384}
+	req := &GeminiRequest{
+		Contents:         []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "go"}}}},
+		GenerationConfig: &GeminiGenConfig{MaxOutputTokens: 65536},
+	}
+	opts := TranslateOptions{Model: model}
+
+	aReq, err := GeminiToAnthropic(req, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aReq.MaxTokens != 16384 {
+		t.Fatalf("anthropic max_tokens = %d, want 16384", aReq.MaxTokens)
+	}
+	oReq, err := GeminiToOpenAI(req, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oReq.MaxCompletionTokens != 16384 {
+		t.Fatalf("openai max_completion_tokens = %d, want 16384", oReq.MaxCompletionTokens)
+	}
+	rReq, err := GeminiToResponses(req, ResponsesOptions{TranslateOptions: opts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rReq.MaxOutputTokens != 16384 {
+		t.Fatalf("responses max_output_tokens = %d, want 16384", rReq.MaxOutputTokens)
+	}
+}
+
+func TestAnthropicThinkingBudgetStaysBelowCappedMaxTokens(t *testing.T) {
+	model := config.ModelConfig{
+		ID: "small-executor", Reasoning: true, MaxTokens: 2048, DefaultMaxOut: 2048,
+		Thinking: config.ThinkingConfig{Mode: "enabled", BudgetTokens: 32768},
+	}
+	req := &GeminiRequest{
+		Contents:         []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "go"}}}},
+		GenerationConfig: &GeminiGenConfig{MaxOutputTokens: 65536, ThinkingConfig: &GeminiThinkingConfig{ThinkingBudget: 60000}},
+	}
+	aReq, err := GeminiToAnthropic(req, TranslateOptions{Model: model})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aReq.MaxTokens != 2048 {
+		t.Fatalf("max_tokens = %d, want 2048", aReq.MaxTokens)
+	}
+	if aReq.Thinking == nil || aReq.Thinking.Type != "enabled" {
+		t.Fatalf("thinking config lost: %+v", aReq.Thinking)
+	}
+	if aReq.Thinking.BudgetTokens >= aReq.MaxTokens {
+		t.Fatalf("budget_tokens %d must stay < max_tokens %d", aReq.Thinking.BudgetTokens, aReq.MaxTokens)
+	}
+
+	// A cap below the minimum thinking budget disables thinking cleanly.
+	model.MaxTokens = 1024
+	model.DefaultMaxOut = 1024
+	aReq2, err := GeminiToAnthropic(req, TranslateOptions{Model: model})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aReq2.Thinking == nil || aReq2.Thinking.Type != "disabled" {
+		t.Fatalf("tiny max_tokens must disable thinking: %+v", aReq2.Thinking)
+	}
+}
+
+func TestAnthropicAdaptiveClampsWhenEffortsEmpty(t *testing.T) {
+	model := config.ModelConfig{
+		ID: "claude-sonnet-4-6", Reasoning: true, MaxTokens: 16384, DefaultMaxOut: 16384,
+		Thinking: config.ThinkingConfig{Mode: "anthropic-adaptive"},
+	}
+	req := &GeminiRequest{Contents: []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "go"}}}}}
+	for _, tc := range []struct {
+		override string
+		want     string
+	}{
+		{"ultra", "max"},
+		{"xhigh", "high"},
+		{"minimal", "low"},
+		{"high", "high"},
+	} {
+		out, err := GeminiToAnthropic(req, TranslateOptions{Model: model, EffortOverride: tc.override})
+		if err != nil {
+			t.Fatalf("GeminiToAnthropic(%s): %v", tc.override, err)
+		}
+		if out.Thinking == nil || out.Thinking.Type != "adaptive" || out.OutputConfig == nil || out.OutputConfig.Effort != tc.want {
+			t.Fatalf("override %s -> thinking=%+v output=%+v, want effort %s", tc.override, out.Thinking, out.OutputConfig, tc.want)
+		}
+	}
+}
+
+func TestAnthropicOffEffortParityAcrossSources(t *testing.T) {
+	for _, mode := range []string{"anthropic-adaptive", "enabled"} {
+		for _, tc := range []struct {
+			name         string
+			override     string
+			level        string
+			defaultLevel string
+		}{
+			{"override", " off ", "", "high"},
+			{"thinking-level", "", "OFF", "high"},
+			{"default-level", "", "", "off"},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				model := config.ModelConfig{
+					ID: "claude-test", Reasoning: true, MaxTokens: 256, DefaultMaxOut: 256,
+					Thinking: config.ThinkingConfig{Mode: mode, DefaultLevel: tc.defaultLevel},
+				}
+				req := &GeminiRequest{Contents: []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "hi"}}}}}
+				if tc.level != "" {
+					req.GenerationConfig = &GeminiGenConfig{ThinkingConfig: &GeminiThinkingConfig{ThinkingLevel: tc.level}}
+				}
+				out, err := GeminiToAnthropic(req, TranslateOptions{Model: model, EffortOverride: tc.override})
+				if err != nil {
+					t.Fatalf("GeminiToAnthropic: %v", err)
+				}
+				if out.Thinking == nil || out.Thinking.Type != "disabled" {
+					t.Fatalf("thinking = %+v, want disabled", out.Thinking)
+				}
+				if out.OutputConfig != nil {
+					t.Fatalf("expected nil output_config when off, got %+v", out.OutputConfig)
+				}
+				if out.MaxTokens != 512 {
+					t.Fatalf("MaxTokens = %d, want 512", out.MaxTokens)
+				}
+			})
+		}
+	}
+}

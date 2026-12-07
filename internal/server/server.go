@@ -1,12 +1,16 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +19,7 @@ import (
 	"agy-byom/internal/config"
 	"agy-byom/internal/router"
 	"agy-byom/internal/telemetry"
+	"agy-byom/internal/version"
 )
 
 type Server struct {
@@ -34,6 +39,7 @@ type Server struct {
 	httpClient        *http.Client
 	startedAt         time.Time
 	mux               *http.ServeMux
+	updateChecker     *version.UpdateChecker
 }
 
 func New(store *config.Store, tel *telemetry.Store) *Server {
@@ -50,6 +56,7 @@ func New(store *config.Store, tel *telemetry.Store) *Server {
 		geminiUpstreamURL: "https://generativelanguage.googleapis.com",
 		startedAt:         time.Now().UTC(),
 		mux:               http.NewServeMux(),
+		updateChecker:     version.NewUpdateChecker(version.Version),
 	}
 	s.httpClient = &http.Client{
 		// Timeout=0 so long streaming responses are never killed mid-stream;
@@ -104,7 +111,54 @@ func New(store *config.Store, tel *telemetry.Store) *Server {
 	s.kiroSignIn = auth.NewKiroSignIn()
 
 	s.registerRoutes()
+	if updateCheckAutoStartEnabled() {
+		// Warm the update cache in the background so neither startup nor the
+		// overview endpoint ever blocks on GitHub.
+		s.updateChecker.StartBackground(context.Background())
+	}
 	return s
+}
+
+// updateCheckAutoStartEnabled reports whether the gateway may start the
+// background update checker on its own. Unit tests never auto-start it:
+// they must not perform real network calls to GitHub.
+func updateCheckAutoStartEnabled() bool {
+	if version.UpdateCheckDisabled() {
+		return false
+	}
+	if flag.Lookup("test.v") != nil {
+		return false // running under `go test`
+	}
+	if len(os.Args) > 0 && strings.HasSuffix(os.Args[0], ".test") {
+		return false
+	}
+	return true
+}
+
+// StartUpdateChecker starts the non-blocking background update refresher.
+// It is a no-op when update checks are disabled via AGY_BYOM_NO_UPDATE_CHECK
+// and safe to call more than once (only the first call starts a goroutine).
+func (s *Server) StartUpdateChecker(ctx context.Context) {
+	if s.updateChecker == nil || version.UpdateCheckDisabled() {
+		return
+	}
+	s.updateChecker.StartBackground(ctx)
+}
+
+// UpdateChecker exposes the update checker so callers (CLI, tests) can read
+// the cached result without triggering network traffic.
+func (s *Server) UpdateChecker() *version.UpdateChecker {
+	return s.updateChecker
+}
+
+// CheckForUpdate performs an on-demand update check and returns the result.
+// The lookup is bounded by the checker timeout and never blocks longer than
+// the configured HTTP timeout.
+func (s *Server) CheckForUpdate(ctx context.Context) version.UpdateInfo {
+	if s.updateChecker == nil {
+		return version.UpdateInfo{CurrentVersion: version.Version}
+	}
+	return s.updateChecker.Refresh(ctx)
 }
 
 func (s *Server) SIWC() *auth.SIWCManager {
@@ -121,11 +175,12 @@ func (s *Server) ListenAddr() string {
 	if host == "" {
 		host = config.DefaultListenHost
 	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 	port := cfg.Server.Port
 	if port == 0 {
 		port = config.DefaultListenPort
 	}
-	return fmt.Sprintf("%s:%d", host, port)
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 func (s *Server) registerRoutes() {
@@ -139,6 +194,7 @@ func (s *Server) registerRoutes() {
 
 	// Admin REST API (Host + Origin + Sec-Fetch-Site + method-protected)
 	s.mux.HandleFunc("/api/v1/overview", s.protectAdminAPI(requireMethod(http.MethodGet, s.handleOverview)))
+	s.mux.HandleFunc("/api/v1/update/check", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleUpdateCheck)))
 	s.mux.HandleFunc("/api/v1/config", s.protectAdminAPI(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
@@ -149,6 +205,7 @@ func (s *Server) registerRoutes() {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		}
 	}))
+	s.mux.HandleFunc("/api/v1/reload", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleReloadConfig)))
 	s.mux.HandleFunc("/api/v1/providers/test", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleTestProvider)))
 	s.mux.HandleFunc("/api/v1/providers/test-tools", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleTestTools)))
 	s.mux.HandleFunc("/api/v1/providers/models", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleDiscoverModels)))

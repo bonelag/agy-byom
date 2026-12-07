@@ -130,11 +130,7 @@ func InstallDesktopHook(cfg config.Config) (DesktopHookStatus, error) {
 		return DesktopHookStatus{}, err
 	}
 
-	port := cfg.Server.Port
-	if port == 0 {
-		port = config.DefaultListenPort
-	}
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	baseURL := EndpointBase(cfg)
 
 	if runtime.GOOS == "windows" {
 		cmdScript := fmt.Sprintf(`@echo off
@@ -352,42 +348,48 @@ func installFishHook(path, baseURL, bundlePath string) error {
     if set -q SSL_CERT_FILE; and test "$SSL_CERT_FILE" != "%s"
       set -gx AGY_BYOM_ORIG_SSL_CERT_FILE "$SSL_CERT_FILE"
     end
-    set -gx SSL_CERT_FILE "%s"`, bundlePath, bundlePath)
+    set -gx SSL_CERT_FILE "%s"
+    set _agy_byom_vars "$_agy_byom_vars,SSL_CERT_FILE"`, bundlePath, bundlePath)
 		sslScrub = fmt.Sprintf(`
   if set -q AGY_BYOM_ORIG_SSL_CERT_FILE
     set -gx SSL_CERT_FILE "$AGY_BYOM_ORIG_SSL_CERT_FILE"
-  else if test "$SSL_CERT_FILE" = "%s"
+  else if set -q SSL_CERT_FILE; and test "$SSL_CERT_FILE" = "%s"
     set -e SSL_CERT_FILE
   end
   set -e AGY_BYOM_ORIG_SSL_CERT_FILE`, bundlePath)
 	}
 	content := fmt.Sprintf(`%s
 set -l _agy_byom_resolving 0
-if test "$ANTIGRAVITY_RESOLVING_ENVIRONMENT" = "1"
+if set -q ANTIGRAVITY_RESOLVING_ENVIRONMENT; and test "$ANTIGRAVITY_RESOLVING_ENVIRONMENT" = "1"
   set _agy_byom_resolving 1
-else if test "$VSCODE_RESOLVING_ENVIRONMENT" = "1"; and string match -q -- "*%s*" "$VSCODE_CODE_CACHE_PATH|$VSCODE_NLS_CONFIG"
+else if set -q VSCODE_RESOLVING_ENVIRONMENT; and test "$VSCODE_RESOLVING_ENVIRONMENT" = "1"; and string match -q -- "*%s*" "$VSCODE_CODE_CACHE_PATH|$VSCODE_NLS_CONFIG"
   set _agy_byom_resolving 1
 end
-if test "$_agy_byom_resolving" = "1" -a "$AGY_BYOM_HOOK_ACTIVE" != "1"
+if test "$_agy_byom_resolving" = "1"; and begin; not set -q AGY_BYOM_HOOK_ACTIVE; or test "$AGY_BYOM_HOOK_ACTIVE" != "1"; end
   if curl -fsS --max-time 1 "%s/healthz" >/dev/null 2>&1
-    if set -q CLOUD_CODE_URL
+    set -l _agy_byom_prefix "AGY_BYOM_ORIG_"
+    if set -q CLOUD_CODE_URL; and test -n "$CLOUD_CODE_URL"
       set -gx AGY_BYOM_ORIG_CLOUD_CODE_URL "$CLOUD_CODE_URL"
     end
-    if set -q GOOGLE_GEMINI_BASE_URL
+    if set -q GOOGLE_GEMINI_BASE_URL; and test -n "$GOOGLE_GEMINI_BASE_URL"
       set -gx AGY_BYOM_ORIG_GOOGLE_GEMINI_BASE_URL "$GOOGLE_GEMINI_BASE_URL"
     end
-    if set -q AICODE_ENDPOINT_URL
+    if set -q AICODE_ENDPOINT_URL; and test -n "$AICODE_ENDPOINT_URL"
       set -gx AGY_BYOM_ORIG_AICODE_ENDPOINT_URL "$AICODE_ENDPOINT_URL"
     end
-    if test -z "$GEMINI_API_KEY" -o "$GEMINI_API_KEY" = "agy-byom-local"
+    set -l _agy_byom_vars "CLOUD_CODE_URL,GOOGLE_GEMINI_BASE_URL,AICODE_ENDPOINT_URL"
+    if not set -q GEMINI_API_KEY; or test -z "$GEMINI_API_KEY"; or test "$GEMINI_API_KEY" = "agy-byom-local"
       set -gx GEMINI_API_KEY "agy-byom-local"
+      set _agy_byom_vars "$_agy_byom_vars,GEMINI_API_KEY"
     end%s
     set -gx CLOUD_CODE_URL "%s"
     set -gx GOOGLE_GEMINI_BASE_URL "%s"
     set -gx AICODE_ENDPOINT_URL "%s"
     set -gx AGY_BYOM_HOOK_ACTIVE "1"
+    set -gx JETSKI_MCP_ENV_RESTORE_PREFIX "$_agy_byom_prefix"
+    set -gx JETSKI_MCP_ENV_RESTORE_VARS "$_agy_byom_vars"
   end
-else if test "$_agy_byom_resolving" != "1" -a "$AGY_BYOM_HOOK_ACTIVE" = "1"
+else if test "$_agy_byom_resolving" != "1"; and set -q AGY_BYOM_HOOK_ACTIVE; and test "$AGY_BYOM_HOOK_ACTIVE" = "1"
   if set -q AGY_BYOM_ORIG_CLOUD_CODE_URL
     set -gx CLOUD_CODE_URL "$AGY_BYOM_ORIG_CLOUD_CODE_URL"
   else
@@ -403,10 +405,10 @@ else if test "$_agy_byom_resolving" != "1" -a "$AGY_BYOM_HOOK_ACTIVE" = "1"
   else
     set -e AICODE_ENDPOINT_URL
   end
-  if test "$GEMINI_API_KEY" = "agy-byom-local"
+  if set -q GEMINI_API_KEY; and test "$GEMINI_API_KEY" = "agy-byom-local"
     set -e GEMINI_API_KEY
   end%s
-  set -e AGY_BYOM_HOOK_ACTIVE AGY_BYOM_ORIG_CLOUD_CODE_URL AGY_BYOM_ORIG_GOOGLE_GEMINI_BASE_URL AGY_BYOM_ORIG_AICODE_ENDPOINT_URL
+  set -e AGY_BYOM_HOOK_ACTIVE AGY_BYOM_ORIG_CLOUD_CODE_URL AGY_BYOM_ORIG_GOOGLE_GEMINI_BASE_URL AGY_BYOM_ORIG_AICODE_ENDPOINT_URL JETSKI_MCP_ENV_RESTORE_PREFIX JETSKI_MCP_ENV_RESTORE_VARS
 end
 %s
 `, hookMarkerBegin, antigravityIDEProductName, baseURL, sslExport, baseURL, baseURL, baseURL, sslScrub, hookMarkerEnd)

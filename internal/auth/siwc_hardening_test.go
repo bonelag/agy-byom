@@ -30,12 +30,14 @@ type fakeOpenAI struct {
 
 	mu              sync.Mutex
 	refreshCount    int
-	refreshGrants   []string // refresh_token values received, in order
-	accessToken     string   // access token issued on refresh
-	refreshToken    string   // refresh token issued on refresh ("" = keep)
-	earliestRefresh int64    // earliest_refresh_at included in refresh responses
-	failGrant       string   // if set, refresh fails with this OAuth error code
-	issuedNonce     string   // nonce captured from the scripted authorization URL
+	refreshGrants   []string      // refresh_token values received, in order
+	accessToken     string        // access token issued on refresh
+	refreshToken    string        // refresh token issued on refresh ("" = keep)
+	earliestRefresh int64         // earliest_refresh_at included in refresh responses
+	failGrant       string        // if set, refresh fails with this OAuth error code
+	issuedNonce     string        // nonce captured from the scripted authorization URL
+	refreshHook     func()        // run inside the refresh handler before answering (blocking tests)
+	refreshDelay    time.Duration // hold the response this long (cross-manager dedupe tests)
 }
 
 func newFakeOpenAI(t *testing.T) *fakeOpenAI {
@@ -97,9 +99,18 @@ func newFakeOpenAI(t *testing.T) *fakeOpenAI {
 				return
 			}
 			f.mu.Lock()
-			defer f.mu.Unlock()
 			f.refreshCount++
 			f.refreshGrants = append(f.refreshGrants, r.Form.Get("refresh_token"))
+			hook, delay := f.refreshHook, f.refreshDelay
+			f.mu.Unlock()
+			if hook != nil {
+				hook()
+			}
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
 			if f.failGrant != "" {
 				w.WriteHeader(http.StatusBadRequest)
 				fmt.Fprintf(w, `{"error":%q}`, f.failGrant)
@@ -383,11 +394,17 @@ func TestBeginSignInAsyncSuccess(t *testing.T) {
 	if strings.Contains(fmt.Sprintf("%+v", done), "rt_initial") || strings.Contains(fmt.Sprintf("%+v", done), "at_initial") {
 		t.Fatalf("status payload leaks tokens: %+v", done)
 	}
-	// Slot freed after success: a new flow may start.
+	// Slot freed after success: a new flow may start. A failing browser opener
+	// no longer ends the flow (headless sign-in stays pending on the manual
+	// URL), so prove the slot is free and then cancel it.
 	if _, err := m.BeginSignIn("", false, func(string) error { return errors.New("no browser") }); err != nil {
 		t.Fatalf("restart after success: %v", err)
 	}
-	waitStatus(t, m, "error")
+	waitStatus(t, m, "pending")
+	if !m.CancelSignIn() {
+		t.Fatal("CancelSignIn returned false for the restarted flow")
+	}
+	waitStatus(t, m, "cancelled")
 }
 
 func waitStatus(t *testing.T, m *SIWCManager, want string) SignInStatus {
@@ -440,9 +457,17 @@ func TestBeginSignInCancelAndRestart(t *testing.T) {
 	}
 	waitStatus(t, m, "cancelled")
 
-	// Slot freed: a new flow can start (and be cancelled too).
+	// Slot freed: a new flow can start (and be cancelled too). A browser
+	// failure keeps it pending for a manual sign-in instead of erroring out.
 	if _, err := m.BeginSignIn("", false, func(string) error { return errors.New("browser unavailable") }); err != nil {
 		t.Fatalf("restart after cancel: %v", err)
 	}
-	waitStatus(t, m, "error")
+	restarted := waitStatus(t, m, "pending")
+	if restarted.LoginURL == "" {
+		t.Fatalf("restarted flow must expose the manual sign-in URL: %+v", restarted)
+	}
+	if !m.CancelSignIn() {
+		t.Fatal("CancelSignIn returned false for the restarted flow")
+	}
+	waitStatus(t, m, "cancelled")
 }

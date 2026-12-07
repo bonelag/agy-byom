@@ -134,7 +134,7 @@ func (s *Store) Load() error {
 	}
 	cfg := fromPersisted(pc)
 	applyDefaults(&cfg)
-	if err := ValidateConfig(&cfg); err != nil {
+	if err := validateConfig(&cfg, false); err != nil {
 		return fmt.Errorf("invalid config %s: %w", s.path, err)
 	}
 
@@ -385,6 +385,12 @@ func applyDefaults(cfg *Config) {
 	if cfg.Routing.TierMap == nil {
 		cfg.Routing.TierMap = map[string]string{}
 	}
+	if cfg.Routing.SubagentRoutes == nil {
+		cfg.Routing.SubagentRoutes = map[string]SubagentRouteConfig{}
+	}
+	if cfg.Routing.SubagentRoutingEnabled == nil {
+		cfg.Routing.SubagentRoutingEnabled = boolPtr(true)
+	}
 	if cfg.Guardrails.MaxRequestsPerMinute <= 0 {
 		cfg.Guardrails.MaxRequestsPerMinute = def.Guardrails.MaxRequestsPerMinute
 	}
@@ -452,8 +458,29 @@ func cloneConfig(cfg Config) Config {
 		out.Providers[i] = cp
 	}
 	out.Routing.TierMap = cloneMap(cfg.Routing.TierMap)
-	out.Routing.FallbackOrder = append([]string{}, cfg.Routing.FallbackOrder...)
-	out.Antigravity.SyncedModels = append([]string{}, cfg.Antigravity.SyncedModels...)
+	if cfg.Routing.SubagentRoutingEnabled != nil {
+		out.Routing.SubagentRoutingEnabled = boolPtr(*cfg.Routing.SubagentRoutingEnabled)
+	}
+	if cfg.Routing.SubagentRoutes != nil {
+		out.Routing.SubagentRoutes = make(map[string]SubagentRouteConfig, len(cfg.Routing.SubagentRoutes))
+		for mode, route := range cfg.Routing.SubagentRoutes {
+			out.Routing.SubagentRoutes[mode] = route
+		}
+	}
+	out.Routing.FallbackOrder = cloneStrings(cfg.Routing.FallbackOrder)
+	out.Antigravity.ExtraOrchestrators = cloneStrings(cfg.Antigravity.ExtraOrchestrators)
+	out.Antigravity.SyncedModels = cloneStrings(cfg.Antigravity.SyncedModels)
+	return out
+}
+
+// cloneStrings copies a string slice, keeping nil as nil so an unset list does
+// not turn into an empty one on the JSON wire.
+func cloneStrings(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
 	return out
 }
 

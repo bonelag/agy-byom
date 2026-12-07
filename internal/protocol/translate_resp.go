@@ -11,10 +11,13 @@ import (
 
 // AnthropicUnaryToGemini converts a complete Anthropic Messages response into a
 // Gemini GenerateContentResponse and returns normalized usage telemetry.
-func AnthropicUnaryToGemini(resp *AnthropicResponse, modelLabel string, caches ...*ReplayCache) (*GeminiResponse, UsageSnapshot) {
+// Optional trailing arguments: a *ReplayCache and/or a *ToolResponseContext
+// (request tool schemas + artifact dir) used to normalize outgoing tool calls.
+func AnthropicUnaryToGemini(resp *AnthropicResponse, modelLabel string, extras ...any) (*GeminiResponse, UsageSnapshot) {
 	cache := DefaultReplayCache
-	if len(caches) > 0 && caches[0] != nil {
-		cache = caches[0]
+	toolCtx := firstToolResponseContext(toolContextsFromExtras(extras))
+	if c := replayCacheFromExtras(extras); c != nil {
+		cache = c
 	}
 	usage := UsageSnapshot{
 		InputTokens:        resp.Usage.InputTokens,
@@ -43,6 +46,7 @@ func AnthropicUnaryToGemini(resp *AnthropicResponse, modelLabel string, caches .
 			if m, ok := b.Input.(map[string]any); ok && m != nil {
 				args = m
 			}
+			args = NormalizeOutgoingToolCall(b.Name, args, toolCtx)
 			parts = append(parts, GeminiPart{
 				ThoughtSignature: PlaceholderThoughtSignature,
 				FunctionCall: &GeminiFunctionCall{
@@ -73,15 +77,17 @@ func AnthropicUnaryToGemini(resp *AnthropicResponse, modelLabel string, caches .
 // StreamAnthropicToGemini reads an Anthropic Messages SSE stream from src and
 // emits Gemini GenerateContentResponse chunks via emitChunk. It handles text,
 // thinking + signatures, buffered tool_use JSON assembly, and final usage.
+// Optional trailing arguments mirror AnthropicUnaryToGemini.
 func StreamAnthropicToGemini(
 	src io.Reader,
 	modelLabel string,
 	emitChunk func(chunk *GeminiResponse) error,
-	caches ...*ReplayCache,
+	extras ...any,
 ) (UsageSnapshot, error) {
 	cache := DefaultReplayCache
-	if len(caches) > 0 && caches[0] != nil {
-		cache = caches[0]
+	toolCtx := firstToolResponseContext(toolContextsFromExtras(extras))
+	if c := replayCacheFromExtras(extras); c != nil {
+		cache = c
 	}
 	var usage UsageSnapshot
 
@@ -106,6 +112,7 @@ func StreamAnthropicToGemini(
 		if len(args) == 0 && len(tool.initialArgs) > 0 {
 			args = tool.initialArgs
 		}
+		args = NormalizeOutgoingToolCall(tool.name, args, toolCtx)
 		return emitChunk(&GeminiResponse{
 			ResponseID:   usage.ResponseID,
 			ModelVersion: modelLabel,
@@ -143,6 +150,8 @@ func StreamAnthropicToGemini(
 
 	var eventName string
 	var dataLines []string
+	var sawValidEvent bool
+	var lastMalformed string
 
 	flushEvent := func() error {
 		if len(dataLines) == 0 {
@@ -160,7 +169,8 @@ func StreamAnthropicToGemini(
 
 		var ev AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-			// Skip malformed keepalive lines safely
+			// Skip malformed keepalive lines safely, but remember for empty-stream diagnosis
+			lastMalformed = payload
 			return nil
 		}
 		evType := ev.Type
@@ -176,6 +186,7 @@ func StreamAnthropicToGemini(
 			return fmt.Errorf("upstream anthropic stream error")
 
 		case "message_start":
+			sawValidEvent = true
 			if ev.Message != nil {
 				usage.ResponseID = ev.Message.ID
 				usage.InputTokens = ev.Message.Usage.InputTokens
@@ -188,6 +199,7 @@ func StreamAnthropicToGemini(
 			}
 
 		case "content_block_start":
+			sawValidEvent = true
 			if ev.ContentBlock != nil {
 				blockTypes[ev.Index] = ev.ContentBlock.Type
 				if ev.ContentBlock.Type == "tool_use" {
@@ -216,6 +228,7 @@ func StreamAnthropicToGemini(
 			}
 
 		case "content_block_delta":
+			sawValidEvent = true
 			if ev.Delta == nil {
 				return nil
 			}
@@ -276,6 +289,7 @@ func StreamAnthropicToGemini(
 			}
 
 		case "content_block_stop":
+			sawValidEvent = true
 			if sb, ok := thinkingSigs[ev.Index]; ok {
 				delete(thinkingSigs, ev.Index)
 				if text := thinkingText[ev.Index]; text != nil {
@@ -289,6 +303,7 @@ func StreamAnthropicToGemini(
 			}
 
 		case "message_delta":
+			sawValidEvent = true
 			if ev.Delta != nil && ev.Delta.StopReason != "" {
 				usage.StopReason = ev.Delta.StopReason
 			}
@@ -311,6 +326,7 @@ func StreamAnthropicToGemini(
 			}
 
 		case "message_stop":
+			sawValidEvent = true
 			sentMessageStop = true
 			return emitStopChunk()
 		}
@@ -341,6 +357,12 @@ func StreamAnthropicToGemini(
 	}
 	if err := flushEvent(); err != nil {
 		return usage, err
+	}
+	if !sawValidEvent {
+		if lastMalformed != "" {
+			return usage, fmt.Errorf("upstream anthropic stream contained no valid SSE events (last malformed payload: %s)", truncate(lastMalformed, 200))
+		}
+		return usage, fmt.Errorf("upstream anthropic stream ended without any valid SSE events")
 	}
 	if !sentMessageStop {
 		if len(thinkingSigs) > 0 {
@@ -392,6 +414,29 @@ func decodeToolArgs(raw string) map[string]any {
 		args = map[string]any{}
 	}
 	return args
+}
+
+// replayCacheFromExtras picks the first *ReplayCache from optional trailing
+// translator arguments.
+func replayCacheFromExtras(extras []any) *ReplayCache {
+	for _, e := range extras {
+		if c, ok := e.(*ReplayCache); ok && c != nil {
+			return c
+		}
+	}
+	return nil
+}
+
+// toolContextsFromExtras collects *ToolResponseContext values from optional
+// trailing translator arguments.
+func toolContextsFromExtras(extras []any) []*ToolResponseContext {
+	var out []*ToolResponseContext
+	for _, e := range extras {
+		if c, ok := e.(*ToolResponseContext); ok && c != nil {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func mapStopReason(reason string) string {

@@ -169,13 +169,19 @@ func KiroToolNames(req *AnthropicRequest) map[string]string {
 
 // KiroThinkingBudget is how long a model thinking aloud may think.
 func KiroThinkingBudget(effort string) int {
-	switch effort {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "minimal":
+		return 4000
 	case "low":
 		return 10000
 	case "high":
 		return 30000
-	case "xhigh", "max":
+	case "xhigh":
 		return 50000
+	case "max":
+		return 60000
+	case "ultra":
+		return 64000
 	}
 	return 20000
 }
@@ -1054,11 +1060,7 @@ func KiroStreamToAnthropic(ctx context.Context, body io.Reader, model string, th
 		return nil, err
 	}
 	for _, t := range tools {
-		args := map[string]any{}
-		_ = json.Unmarshal([]byte(t.args.String()), &args)
-		if args == nil {
-			args = map[string]any{}
-		}
+		args := decodeToolArgs(t.args.String())
 		resp.Content = append(resp.Content, AnthropicContentBlock{Type: "tool_use", ID: t.id, Name: t.name, Input: args})
 	}
 	if resp.StopReason == "" {

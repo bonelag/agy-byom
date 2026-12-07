@@ -1,14 +1,13 @@
 package antigravity
 
 import (
-	"errors"
-	"fmt"
-	"os"
+	"context"
 	"path/filepath"
 	"sync"
 	"time"
 
 	"agy-byom/internal/config"
+	"agy-byom/internal/filelock"
 )
 
 // syncMu serializes ApplySync/RemoveSync within this process: HTTP handlers
@@ -25,10 +24,7 @@ const (
 	// syncLockTimeout bounds how long we wait for a peer process to finish its
 	// read-modify-write cycle before giving up with an error.
 	syncLockTimeout = 10 * time.Second
-	syncLockRetry   = 50 * time.Millisecond
 )
-
-var errLockTimeout = errors.New("timed out waiting for another agy-byom process to finish syncing settings")
 
 // lockSyncSettings acquires the cross-process advisory lock covering ALL
 // settings surfaces (CLI settings.json, IDE settings.json, env hook / shell
@@ -42,21 +38,7 @@ var errLockTimeout = errors.New("timed out waiting for another agy-byom process 
 func lockSyncSettings() (func(), error) {
 	dir, err := config.DefaultConfigDir()
 	if err != nil {
-		return nil, fmt.Errorf("resolve lock dir: %w", err)
+		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("create lock dir: %w", err)
-	}
-	f, err := os.OpenFile(filepath.Join(dir, syncLockName), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open settings sync lock: %w", err)
-	}
-	if err := lockFileExclusive(f, syncLockTimeout); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("acquire settings sync lock: %w", err)
-	}
-	return func() {
-		_ = unlockFile(f)
-		_ = f.Close()
-	}, nil
+	return filelock.Acquire(context.Background(), filepath.Join(dir, syncLockName), syncLockTimeout)
 }

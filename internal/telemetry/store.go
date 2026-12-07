@@ -22,6 +22,7 @@ type RequestEvent struct {
 	ModelID           string    `json:"modelId"`
 	ModelRef          string    `json:"modelRef"`
 	RouteReason       string    `json:"routeReason"`
+	SubagentMode      string    `json:"subagentMode,omitempty"`
 	Effort            string    `json:"effort,omitempty"`
 	Stream            bool      `json:"stream"`
 	FallbackUsed      bool      `json:"fallbackUsed,omitempty"`
@@ -69,6 +70,17 @@ type ModelStats struct {
 	TotalLatencyMs    int64   `json:"totalLatencyMs"`
 	TotalTTFTMs       int64   `json:"totalTtftMs"`
 	TTFTCount         int64   `json:"ttftCount"`
+}
+
+type SubagentStats struct {
+	Mode           string    `json:"mode"`
+	Requests       int64     `json:"requests"`
+	Errors         int64     `json:"errors"`
+	AvgLatencyMs   int64     `json:"avgLatencyMs"`
+	TotalLatencyMs int64     `json:"totalLatencyMs"`
+	LastModelRef   string    `json:"lastModelRef,omitempty"`
+	LastEffort     string    `json:"lastEffort,omitempty"`
+	LastRequestAt  time.Time `json:"lastRequestAt,omitempty"`
 }
 
 type ProviderStats struct {
@@ -131,24 +143,26 @@ type Summary struct {
 	ByProvider         []ProviderStats  `json:"byProvider"`
 	ByAccount          []AccountStats   `json:"byAccount"`
 	ByModel            []ModelStats     `json:"byModel"`
+	BySubagent         []SubagentStats  `json:"bySubagent"`
 	Hourly             []TimeBucket     `json:"hourly"`
 	Daily              []TimeBucket     `json:"daily"`
 	RecentRequests     []RequestEvent   `json:"recentRequests"`
 }
 
 type persistedState struct {
-	TotalRequests    int64                    `json:"totalRequests"`
-	TotalErrors      int64                    `json:"totalErrors"`
-	TotalInput       int64                    `json:"totalInput"`
-	TotalOutput      int64                    `json:"totalOutput"`
-	TotalCacheRead   int64                    `json:"totalCacheRead"`
-	TotalCacheCreate int64                    `json:"totalCacheCreate"`
-	TotalLatencyMs   int64                    `json:"totalLatencyMs"`
-	ByModel          map[string]*ModelStats   `json:"byModel"`
-	ByAccount        map[string]*AccountStats `json:"byAccount,omitempty"`
-	Hourly           map[string]*TimeBucket   `json:"hourly"`
-	Daily            map[string]*TimeBucket   `json:"daily"`
-	Recent           []RequestEvent           `json:"recent"`
+	TotalRequests    int64                     `json:"totalRequests"`
+	TotalErrors      int64                     `json:"totalErrors"`
+	TotalInput       int64                     `json:"totalInput"`
+	TotalOutput      int64                     `json:"totalOutput"`
+	TotalCacheRead   int64                     `json:"totalCacheRead"`
+	TotalCacheCreate int64                     `json:"totalCacheCreate"`
+	TotalLatencyMs   int64                     `json:"totalLatencyMs"`
+	ByModel          map[string]*ModelStats    `json:"byModel"`
+	ByAccount        map[string]*AccountStats  `json:"byAccount,omitempty"`
+	BySubagent       map[string]*SubagentStats `json:"bySubagent,omitempty"`
+	Hourly           map[string]*TimeBucket    `json:"hourly"`
+	Daily            map[string]*TimeBucket    `json:"daily"`
+	Recent           []RequestEvent            `json:"recent"`
 }
 
 type Store struct {
@@ -169,10 +183,11 @@ func NewStore(dataDir string) *Store {
 		startedAt:   time.Now().UTC(),
 		subscribers: make(map[chan RequestEvent]struct{}),
 		state: persistedState{
-			ByModel:   make(map[string]*ModelStats),
-			ByAccount: make(map[string]*AccountStats),
-			Hourly:    make(map[string]*TimeBucket),
-			Daily:     make(map[string]*TimeBucket),
+			ByModel:    make(map[string]*ModelStats),
+			ByAccount:  make(map[string]*AccountStats),
+			BySubagent: make(map[string]*SubagentStats),
+			Hourly:     make(map[string]*TimeBucket),
+			Daily:      make(map[string]*TimeBucket),
 		},
 	}
 	if dataDir != "" {
@@ -231,6 +246,12 @@ func (s *Store) Record(ev RequestEvent) {
 			s.state.ByAccount = make(map[string]*AccountStats)
 		}
 		addAccountEvent(s.state.ByAccount, ev)
+	}
+	if ev.SubagentMode != "" && ev.RouteReason != "background-guard" {
+		if s.state.BySubagent == nil {
+			s.state.BySubagent = make(map[string]*SubagentStats)
+		}
+		addSubagentEvent(s.state.BySubagent, ev)
 	}
 
 	hourKey := ev.Timestamp.UTC().Format("2006-01-02T15")
@@ -345,10 +366,11 @@ func (s *Store) Reset() {
 		s.flushTimer = nil
 	}
 	s.state = persistedState{
-		ByModel:   make(map[string]*ModelStats),
-		ByAccount: make(map[string]*AccountStats),
-		Hourly:    make(map[string]*TimeBucket),
-		Daily:     make(map[string]*TimeBucket),
+		ByModel:    make(map[string]*ModelStats),
+		ByAccount:  make(map[string]*AccountStats),
+		BySubagent: make(map[string]*SubagentStats),
+		Hourly:     make(map[string]*TimeBucket),
+		Daily:      make(map[string]*TimeBucket),
 	}
 	s.dirty = false
 	s.dirtySeq++
@@ -525,6 +547,17 @@ func (s *Store) Summary(recentLimit int) Summary {
 		return sum.ByAccount[i].AccountID < sum.ByAccount[j].AccountID
 	})
 
+	for _, stats := range s.state.BySubagent {
+		cp := *stats
+		if cp.Requests > 0 {
+			cp.AvgLatencyMs = cp.TotalLatencyMs / cp.Requests
+		}
+		sum.BySubagent = append(sum.BySubagent, cp)
+	}
+	sort.Slice(sum.BySubagent, func(i, j int) bool {
+		return sum.BySubagent[i].Mode < sum.BySubagent[j].Mode
+	})
+
 	sum.Hourly = sortedBuckets(s.state.Hourly, 24)
 	sum.Daily = sortedBuckets(s.state.Daily, 14)
 
@@ -562,6 +595,30 @@ func addAccountEvent(m map[string]*AccountStats, ev RequestEvent) {
 	}
 	if ev.Timestamp.After(as.LastRequestAt) {
 		as.LastRequestAt = ev.Timestamp
+	}
+}
+
+func addSubagentEvent(m map[string]*SubagentStats, ev RequestEvent) {
+	if ev.SubagentMode == "" || ev.RouteReason == "background-guard" {
+		return
+	}
+	stats := m[ev.SubagentMode]
+	if stats == nil {
+		stats = &SubagentStats{Mode: ev.SubagentMode}
+		m[ev.SubagentMode] = stats
+	}
+	stats.Requests++
+	if ev.StatusCode >= 400 || ev.Error != "" {
+		stats.Errors++
+	}
+	stats.TotalLatencyMs += ev.LatencyMs
+	if ev.Timestamp.After(stats.LastRequestAt) || ev.Timestamp.Equal(stats.LastRequestAt) {
+		stats.LastRequestAt = ev.Timestamp
+		stats.LastModelRef = ev.ModelRef
+		if stats.LastModelRef == "" {
+			stats.LastModelRef = ev.ProviderID + "/" + ev.ModelID
+		}
+		stats.LastEffort = ev.Effort
 	}
 }
 
@@ -629,6 +686,13 @@ func (s *Store) load() {
 			if ev.AccountID != "" {
 				addAccountEvent(st.ByAccount, ev)
 			}
+		}
+	}
+	if st.BySubagent == nil {
+		st.BySubagent = make(map[string]*SubagentStats)
+		// Recent is newest-first; process older entries first so ties keep the most recent event.
+		for i := min(len(st.Recent), maxRecentRequests) - 1; i >= 0; i-- {
+			addSubagentEvent(st.BySubagent, st.Recent[i])
 		}
 	}
 	if st.Hourly == nil {

@@ -168,7 +168,7 @@ func TestResponsesSIWCRefreshOn401(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	status, _, _, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), gReq, siwcTestTarget(srv), false, false)
+	status, _, _, _, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), gReq, siwcTestTarget(srv), false, false)
 	if err != nil || status != http.StatusOK {
 		t.Fatalf("expected success after 401 refresh, got status=%d err=%v body=%s", status, err, rec.Body.String())
 	}
@@ -206,7 +206,7 @@ func TestResponsesSIWC401RetriesOnlyOnce(t *testing.T) {
 	_ = json.Unmarshal([]byte(siwcTestBody), gReq)
 
 	rec := httptest.NewRecorder()
-	status, _, _, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), gReq, siwcTestTarget(srv), false, false)
+	status, _, _, _, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), gReq, siwcTestTarget(srv), false, false)
 	if status != http.StatusUnauthorized || err == nil {
 		t.Fatalf("expected 401 passthrough, got status=%d err=%v", status, err)
 	}

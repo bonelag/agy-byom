@@ -9,6 +9,7 @@
    - Enforces a sliding 60-second rate limit (`MaxRequestsPerMinute`) and concurrency cap (`MaxConcurrent`).
 3. **Smart Router (`internal/router/router.go`)**:
    - **Background Guard**: detects non-interactive utility requests (no tools/media, small prompt size, e.g., title generation or `/compact` summaries) and routes them to `BackgroundModel` at `minimal` effort.
+   - **Subagent Mode**: when `subagentRoutingEnabled` is active and a subagent mode is detected (e.g., `research`, `browser`, `self`, `swarm`, `run-workflow`, `find-skills`, `image-generator`, `boost`, `teamwork`), applies any configured per-mode model override (taking precedence over the parent model) and/or effort override.
    - **Direct Lookup**: resolves `provider/model`, `alias`, or `id` (including optional `@effort` suffix).
    - **Tier Routing**: maps explicit tier aliases (`flash`, `flash_lite`, `pro`, `byom-fast`, `byom-pro`) and `gemini-*` prefixes.
    - **Multimodal Reroute**: automatically upgrades text-only targets to `MultimodalModel` when images or video parts are present.
@@ -39,11 +40,13 @@ Antigravity ships as three separate products; `ApplySync` enables all detected o
 
 | Surface | Mechanism | Files touched |
 |---|---|---|
-| **Desktop App 2.0** | Fail-safe shell env hook injects `CLOUD_CODE_URL` / `GOOGLE_GEMINI_BASE_URL` / `AICODE_ENDPOINT_URL` only when `ANTIGRAVITY_RESOLVING_ENVIRONMENT=1` and `/healthz` responds; scrubs them in child terminals | `env.sh` + login/interactive RC marker block (`envhook.go`) |
+| **Desktop App 2.0 / IDE env resolution** | Fail-safe shell env hook injects `CLOUD_CODE_URL` / `GOOGLE_GEMINI_BASE_URL` / `AICODE_ENDPOINT_URL` only when `ANTIGRAVITY_RESOLVING_ENVIRONMENT=1`, or `VSCODE_RESOLVING_ENVIRONMENT=1` with an Antigravity IDE code-cache/NLS path (IDE 2.9+; other VS Code forks stay untouched), and `/healthz` responds; scrubs them in child shells that source the hooked RC files — non-login non-interactive children (`zsh -c`) are not covered (see `docs/TROUBLESHOOTING_MACOS.md`) | `env.sh` + login/interactive RC marker block (`envhook.go`) |
 | **CLI (`agy`)** | `customModelsConfig.customModels` entries with `gemini-api://http://127.0.0.1:<port>/models/<id>` names | `~/.gemini/antigravity-cli/settings.json` (`settings.go`) |
 | **Antigravity IDE** (VS Code-based editor) | Two documented user settings merged into the IDE `settings.json`: `jetski.cloudCodeUrl` → gateway (catalog + executor roles flow through the same CloudCode injection as App 2.0), and `codeiumDev.languageServerEnv` → `GEMINI_API_KEY=agy-byom-local` + `GOOGLE_GEMINI_BASE_URL` so the IDE language server's `gemini-api://` client reaches the gateway | `~/.config/Antigravity IDE/User/settings.json` (Linux), `%APPDATA%\Antigravity IDE\User\settings.json` (Windows), `~/Library/Application Support/Antigravity IDE/User/settings.json` (macOS) (`idesettings.go`) |
 
 IDE sync safety rules: every unrelated settings key is preserved (JSONC comments/trailing commas are parsed, values round-tripped); a one-time `0600` `.agy-byom.bak` backup is kept; a real user-provided `GEMINI_API_KEY` or non-loopback `GOOGLE_GEMINI_BASE_URL` is never overwritten or removed; an unparseable file is left byte-identical and reported. OAuth tokens live in the IDE's state database and are never read or written. Restart the IDE once after applying so the language server picks up the new endpoint and env.
+
+Shell-hook scope: the env hook is delivered through login/interactive RC files only (`$ZDOTDIR/.zlogin` + `.zshrc` for zsh). Non-login non-interactive children (`zsh -c`, task runners) never source those files and therefore never run the scrub; they inherit whatever env their parent had. The injected `JETSKI_MCP_ENV_RESTORE_PREFIX`/`JETSKI_MCP_ENV_RESTORE_VARS` pair lets the Antigravity MCP launcher restore originals for the processes it spawns. Hook files are regenerated on every `ApplySync` (install / sync-antigravity / config change), so a binary upgrade takes effect on the next sync — a long-running gateway from before the upgrade keeps the old generated `env.sh` until then.
 
 ### C. Prompt Cache Behavior (what is and is not touched)
 
@@ -60,9 +63,24 @@ There are three distinct "cache" concepts; agy-byom only manages the third:
 ## 2. Antigravity Plugin & BYOM Studio (`plugin/`)
 
 The bundled Antigravity plugin gives you an all-in-one **BYOM Studio** control plane directly inside Antigravity IDE alongside agent observability tools:
-- **BYOM Studio Sidecar (`plugin/sidecars/byom_studio/`)**: host-themed 3-tab UI tailored for the Antigravity side pane (`Models`, `Connect`, `More` → `Usage` / `Activity` / `Routing` / `Integration`) — configure any custom provider and API dialect (`anthropic-messages`, `openai-compatible`, `openai-responses`, or ChatGPT OAuth), toggle models with immediate sync, manage custom headers & thinking parameters behind progressive disclosure, tune guardrails, sync `settings.json`, and monitor live telemetry without opening an external browser.
+- **BYOM Studio Sidecar (`plugin/sidecars/byom_studio/`)**: host-themed 5-tab UI tailored for the Antigravity side pane (`Models`, `Usage`, `Connect`, `More`, `Advanced`; `More` → `Activity` / `Routing` / `Integration`) — configure any custom provider and API dialect (`anthropic-messages`, `openai-compatible`, `openai-responses`, or ChatGPT OAuth), toggle models with immediate sync, manage custom headers & thinking parameters behind progressive disclosure, tune guardrails, sync `settings.json`, and monitor live telemetry without opening an external browser.
 - **MCP Server (`plugin/mcp_config.json`)**: exposes read-only tools `byom_status`, `byom_stats`, and `byom_routes` for agents.
 - **No lifecycle hooks**: plugin versions ≤ 1.0.0 shipped a `SessionStart` status-banner hook, but the Antigravity IDE language server (2.5.x) panics (`type mismatch: cannot convert string to message` in its proto scrubber) when a hook returns an `injectSteps` payload — killing the chat session ("Failed to fetch"). The plugin no longer registers any hooks; `install-plugin` removes stale `hooks.json` from older installs, and `agy-byom hook session-start` is a `{}` no-op for backward compatibility. Status lives in the Studio UI and MCP tools.
+
+### Update notifications (fail-open, never blocking)
+
+`internal/version/update.go` holds a lightweight GitHub Releases checker. It reads `https://api.github.com/repos/minhdevtry/agy-byom/releases/latest` with a bounded body, a short timeout, and a `User-Agent` of `agy-byom/<version>`; every network, rate-limit, or parse failure **fails open** as "no update available" rather than surfacing an error. Results are cached behind a mutex with a 6-hour TTL, and the check runs in the background so `serve` startup and `GET /api/v1/overview` never block on GitHub.
+
+- `GET /api/v1/overview` carries an `update` object (`currentVersion`, `latestVersion`, `updateAvailable`, `releaseUrl`) when the gateway knows about a newer release.
+- `POST /api/v1/update/check` triggers an on-demand refresh and returns the same object; the BYOM Studio sidecar proxies it as `POST /api/update/check`, and the `/studio` browser route maps the same path to `/api/v1/update/check`.
+- The MCP tool `byom_status` mirrors the `update` object so an agent can flag the upgrade; the BYOM Studio UI renders a dismissible top banner (the dismissed version is remembered in `localStorage`) with a release link and a copyable one-line update command.
+- `AGY_BYOM_NO_UPDATE_CHECK=1` disables the check entirely.
+
+### Local loopback TLS & the macOS trust-store split
+
+`internal/server/tls.go` multiplexes plain HTTP and TLS (ALPN `h2` + `http/1.1`, min TLS 1.2) on the single loopback port by peeking the first byte (`0x16` ⇒ TLS). `internal/antigravity/localcerts.go` generates an ECDSA P-256 local CA (10y, `pathlen:0`) and a server leaf (825d, SANs `127.0.0.1`, `::1`, `localhost`), then builds `ca-bundle.pem` = system PEM bundle + local CA; the desktop hook exports it as `SSL_CERT_FILE` so Antigravity's gRPC clients trust local TLS without disabling system CAs.
+
+On macOS the system bundle is `/etc/ssl/cert.pem` — a static PEM snapshot, **not** the Keychain. Security.framework clients (Safari, Chromium) trust the Keychain and ignore `SSL_CERT_FILE` entirely, so the two trust stores diverge: Keychain-only CAs (corporate/MDM-added, and some Apple-managed roots) are untrusted by bundle consumers, and the local CA is untrusted by Keychain consumers (by design — it is never installed into the Keychain). `doctor` surfaces the gap read-only (`InspectTrustStoreGap`, `security find-certificate -a -p`); see `docs/CROSS_PLATFORM.md` for the operator workaround.
 
 ---
 

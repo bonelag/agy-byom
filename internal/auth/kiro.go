@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -43,6 +44,11 @@ type KiroAuth struct {
 	Profile   string // the profile ARN
 	Region    string // where the account's API is
 	Method    string // how it signed in: API key, IAM Identity Center, AWS Builder ID, Google, GitHub, Company IdP
+	// SaveError is set when a refreshed token could not be persisted back to
+	// kiro-cli's database or the IDE's token file. The token itself is valid
+	// and the request is served, but the next process start will reuse the
+	// rotated refresh token and fail; the warning names no token values.
+	SaveError string
 }
 
 // Header sets the headers that say who is calling.
@@ -280,6 +286,7 @@ func KiroAuthFor(ctx context.Context, key string, stale bool) (KiroAuth, error) 
 		kiroAuthCache.m = map[string]kiroCred{}
 	}
 	c, cached := kiroAuthCache.m[id]
+	saveErr := ""
 	if !cached || read.access != c.access || !c.fresh() || stale {
 		if read.profile == "" && read.access == c.access {
 			read.profile = c.profile
@@ -296,6 +303,13 @@ func KiroAuthFor(ctx context.Context, key string, stale bool) (KiroAuth, error) 
 			if c, err = refreshKiro(ctx, c); err != nil {
 				return KiroAuth{}, err
 			}
+			// The refreshed token is valid even when persisting it failed:
+			// serve this request, but surface the failure (Kiro auth state /
+			// provider test shows SaveError) instead of silently losing it.
+			if serr := saveKiro(ctx, c); serr != nil {
+				log.Printf("[kiro] warning: refreshed sign-in could not be saved back: %v; the next restart may require signing in again", serr)
+				saveErr = "Refreshed Kiro token could not be saved back to kiro-cli/the IDE; sign in again if the next restart reports an expired session."
+			}
 		}
 		kiroAuthCache.m[id] = c
 	}
@@ -307,7 +321,7 @@ func KiroAuthFor(ctx context.Context, key string, stale bool) (KiroAuth, error) 
 		c.profile = p
 		kiroAuthCache.m[id] = c
 	}
-	a := KiroAuth{Token: c.access, Profile: c.profile, Region: kiroRegion(c.profile, c.region)}
+	a := KiroAuth{Token: c.access, Profile: c.profile, Region: kiroRegion(c.profile, c.region), SaveError: saveErr}
 	switch {
 	case c.method == "apikey":
 		a.TokenType = "API_KEY"
@@ -411,44 +425,59 @@ func refreshKiro(ctx context.Context, c kiroCred) (kiroCred, error) {
 	if refresh != "" {
 		c.refresh = refresh
 	}
-	saveKiro(ctx, c)
 	return c, nil
 }
 
-// saveKiro writes a refreshed token back where it was read from.
-func saveKiro(ctx context.Context, c kiroCred) {
+// saveKiro writes a refreshed token back where it was read from. A failure
+// is returned (never token values in the message): the in-memory token stays
+// valid, but the caller must warn — the old refresh token on disk was rotated
+// upstream and will be rejected after the next restart.
+func saveKiro(ctx context.Context, c kiroCred) error {
 	expires := c.expires.UTC().Format(time.RFC3339Nano)
 	switch {
 	case c.dbKey != "":
 		rows, err := kiroSQLiteQuery(ctx, kiroCLIDB(), `SELECT value FROM auth_kv WHERE key = '`+sqlLiteral(c.dbKey)+`'`)
-		if err != nil || len(rows) == 0 {
-			return
+		if err != nil {
+			return fmt.Errorf("read kiro-cli sign-in row: %w", err)
+		}
+		if len(rows) == 0 {
+			return errors.New("kiro-cli sign-in row no longer exists")
 		}
 		var m map[string]any
-		if json.Unmarshal([]byte(rows[0][1]), &m) != nil {
-			return
+		if err := json.Unmarshal([]byte(rows[0][1]), &m); err != nil {
+			return fmt.Errorf("parse kiro-cli sign-in row: %w", err)
 		}
 		m["access_token"], m["refresh_token"], m["expires_at"] = c.access, c.refresh, expires
 		if c.profile != "" && c.method == "social" {
 			m["profile_arn"] = c.profile
 		}
 		b, _ := json.Marshal(m)
-		_ = kiroSQLiteExec(ctx, kiroCLIDB(),
-			`UPDATE auth_kv SET value = '`+sqlLiteral(string(b))+`' WHERE key = '`+sqlLiteral(c.dbKey)+`';`)
+		if err := kiroSQLiteExec(ctx, kiroCLIDB(),
+			`UPDATE auth_kv SET value = '`+sqlLiteral(string(b))+`' WHERE key = '`+sqlLiteral(c.dbKey)+`';`); err != nil {
+			return fmt.Errorf("update kiro-cli sign-in: %w", err)
+		}
 	case c.idePath != "":
 		b, err := os.ReadFile(c.idePath)
 		if err != nil {
-			return
+			return fmt.Errorf("read Kiro token file: %w", err)
 		}
 		var m map[string]any
-		if json.Unmarshal(b, &m) != nil {
-			return
+		if err := json.Unmarshal(b, &m); err != nil {
+			return fmt.Errorf("parse Kiro token file: %w", err)
 		}
 		m["accessToken"], m["refreshToken"], m["expiresAt"] = c.access, c.refresh, expires
 		out, _ := json.MarshalIndent(m, "", "  ")
-		_ = writeFileAtomic(c.idePath, out, 0o600)
+		if err := kiroWriteFile(c.idePath, out, 0o600); err != nil {
+			return fmt.Errorf("write Kiro token file: %w", err)
+		}
 	}
+	return nil
 }
+
+// kiroWriteFile persists a refreshed Kiro token file; tests swap it to force a
+// write failure portably (directory permission bits do not block writes on
+// Windows).
+var kiroWriteFile = writeFileAtomic
 
 func sqlLiteral(s string) string { return strings.ReplaceAll(s, "'", "''") }
 

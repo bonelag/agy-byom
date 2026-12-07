@@ -686,7 +686,7 @@ func TestBuildCatalogModelEntryEmitsCheckpointerForLargeContext(t *testing.T) {
 		ContextWindow: 1000000,
 		MaxTokens:     32000,
 	}
-	entry := buildCatalogModelEntry("MODEL_PLACEHOLDER_M334", m, cfg, "GPT 6.2 Sol (High)", "high", 3)
+	entry := buildCatalogModelEntry("MODEL_PLACEHOLDER_M334", "gemini-api://agr/gpt-6.2-sol@high", m, cfg, "GPT 6.2 Sol (High)", 3)
 	if got := entry["maxTokens"]; got != 1040000 {
 		t.Fatalf("maxTokens = %v, want 1040000", got)
 	}
@@ -715,5 +715,82 @@ func TestBuildCatalogModelEntryEmitsCheckpointerForLargeContext(t *testing.T) {
 	}
 	if ckpt["checkpoint_model"] != "MODEL_PLACEHOLDER_M334" {
 		t.Fatalf("checkpoint_model = %v, want MODEL_PLACEHOLDER_M334", ckpt["checkpoint_model"])
+	}
+}
+
+func TestUnlockOrchestratorUnifiedCatalogFeatures(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Antigravity.UnlockOrchestrator = true
+	cfg.Providers = []config.ProviderConfig{
+		{
+			ID: "p1", Name: "P1", Enabled: true,
+			Models: []config.ModelConfig{{
+				ID: "shared-model", Alias: "shared-one", Name: "Shared One", Enabled: true, Reasoning: true,
+				Roles:    []string{"executor"},
+				Thinking: config.ThinkingConfig{Mode: "anthropic-adaptive", DefaultLevel: "ultra", Efforts: []string{"low", "max", "ultra"}},
+			}},
+		},
+		{
+			ID: "p2", Name: "P2", Enabled: true,
+			Models: []config.ModelConfig{{
+				ID: "shared-model", Alias: "shared-two", Name: "Shared Two", Enabled: true, Reasoning: true,
+				Roles:    []string{"orchestrator"},
+				Thinking: config.ThinkingConfig{Mode: "anthropic-adaptive", DefaultLevel: "", Efforts: []string{"ultra"}},
+			}},
+		},
+	}
+
+	doc := map[string]any{
+		"models": map[string]any{
+			"gemini-4-neon-high": map[string]any{"model": "MODEL_PLACEHOLDER_M1", "displayName": "Gemini 4 Neon (High)"},
+		},
+		"groupedModels": map[string]any{
+			"gemini-4-neon": map[string]any{"displayName": "Gemini 4 Neon"},
+		},
+		"agentModelSorts": []any{map[string]any{
+			"displayName": "Recommended",
+			"groups":      []any{map[string]any{"displayName": "Models", "modelIds": []any{"gemini-4-neon-high"}}},
+		}},
+	}
+
+	InjectBYOMModelsIntoCatalog(doc, cfg)
+	models := doc["models"].(map[string]any)
+	grouped := doc["groupedModels"].(map[string]any)
+
+	// Extended efforts (max, ultra) must be present for UnlockOrchestrator: true.
+	if _, ok := models["byom/shared-one-max"]; !ok {
+		t.Fatalf("expected max effort variant with UnlockOrchestrator=true, got %+v", models)
+	}
+	if _, ok := models["byom/shared-one-ultra"]; !ok {
+		t.Fatalf("expected ultra effort variant with UnlockOrchestrator=true, got %+v", models)
+	}
+	grp, ok := grouped["byom/shared-one"].(map[string]any)
+	if !ok || grp["defaultThinkingSuffix"] != "ultra" {
+		t.Fatalf("expected grouped entry with defaultThinkingSuffix=ultra, got %+v", grouped["byom/shared-one"])
+	}
+
+	// Duplicate ID in p2 uses provider-qualified wire URL; single-effort ultra gets @ultra.
+	p2Entry, ok := models["byom/shared-two"].(map[string]any)
+	if !ok || p2Entry["modelUrl"] != "gemini-api://p2/shared-model@ultra" {
+		t.Fatalf("expected provider-qualified @ultra URL for duplicate ID, got %+v", models["byom/shared-two"])
+	}
+
+	// Placeholder backs the first orchestrator-role model (p2/shared-model) with its @ultra URL.
+	ph, ok := models["gemini-pro-orchestrator"].(map[string]any)
+	if !ok || ph["modelUrl"] != "gemini-api://p2/shared-model@ultra" || ph["thinkingLevel"] != 4 {
+		t.Fatalf("unexpected gemini-pro-orchestrator placeholder: %+v", models["gemini-pro-orchestrator"])
+	}
+
+	// Clean reinjection when UnlockOrchestrator is disabled removes BYOM-owned placeholder.
+	cfg.Antigravity.UnlockOrchestrator = false
+	InjectBYOMModelsIntoCatalog(doc, cfg)
+	if _, exists := models["gemini-pro-orchestrator"]; exists {
+		t.Fatalf("BYOM-owned gemini-pro-orchestrator survived UnlockOrchestrator=false reinjection")
+	}
+	sorts := doc["agentModelSorts"].([]any)[0].(map[string]any)["groups"].([]any)[0].(map[string]any)["modelIds"].([]any)
+	for _, id := range sorts {
+		if id == "gemini-pro-orchestrator" {
+			t.Fatalf("gemini-pro-orchestrator survived in agentModelSorts: %v", sorts)
+		}
 	}
 }

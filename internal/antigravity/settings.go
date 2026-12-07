@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"agy-byom/internal/config"
@@ -85,15 +87,16 @@ func ResolveHubSettingsPath(cfg config.Config) string {
 }
 
 func EndpointBase(cfg config.Config) string {
-	host := cfg.Server.Host
+	host := strings.TrimSpace(cfg.Server.Host)
 	if host == "" {
 		host = config.DefaultListenHost
 	}
+	host = strings.Trim(host, "[]")
 	port := cfg.Server.Port
 	if port == 0 {
 		port = config.DefaultListenPort
 	}
-	return fmt.Sprintf("http://%s:%d", host, port)
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 // BuildCustomModelsList generates the exact customModelsConfig.customModels array

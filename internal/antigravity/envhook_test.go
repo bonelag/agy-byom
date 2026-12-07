@@ -263,3 +263,278 @@ func TestWindowsLauncherAutoStartsGatewayAndFailsSafe(t *testing.T) {
 		}
 	}
 }
+
+func TestInstallDesktopHookIPv6AndFishSyntax(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX env hook only")
+	}
+	_, cfg := isolateSyncEnv(t)
+	home := os.Getenv("HOME")
+	t.Setenv("SHELL", "/usr/bin/fish")
+	t.Setenv("ZDOTDIR", "")
+	cfg.Server.Host = "::1"
+	cfg.Server.Port = 24185
+
+	st, err := InstallDesktopHook(cfg)
+	if err != nil {
+		t.Fatalf("InstallDesktopHook: %v", err)
+	}
+	if !st.Installed {
+		t.Fatalf("expected desktop hook installed, got %+v", st)
+	}
+
+	envRaw, err := os.ReadFile(st.EnvFile)
+	if err != nil {
+		t.Fatalf("read env.sh: %v", err)
+	}
+	envStr := string(envRaw)
+	if !strings.Contains(envStr, "http://[::1]:24185/healthz") || strings.Contains(envStr, "127.0.0.1") {
+		t.Fatalf("env.sh did not use EndpointBase IPv6 URL:\n%s", envStr)
+	}
+
+	fishPath := filepath.Join(home, ".config", "fish", "conf.d", "agy-byom.fish")
+	fishRaw, err := os.ReadFile(fishPath)
+	if err != nil {
+		t.Fatalf("read fish hook: %v", err)
+	}
+	fishStr := string(fishRaw)
+	if !strings.Contains(fishStr, "http://[::1]:24185/healthz") || strings.Contains(fishStr, "127.0.0.1") {
+		t.Fatalf("fish hook did not use EndpointBase IPv6 URL:\n%s", fishStr)
+	}
+	if strings.Contains(fishStr, " -a ") || strings.Contains(fishStr, " -o ") {
+		t.Fatalf("fish hook still uses unsafe test -a/-o operators:\n%s", fishStr)
+	}
+	for _, want := range []string{
+		`set -gx JETSKI_MCP_ENV_RESTORE_PREFIX "$_agy_byom_prefix"`,
+		`set -gx JETSKI_MCP_ENV_RESTORE_VARS "$_agy_byom_vars"`,
+		`JETSKI_MCP_ENV_RESTORE_PREFIX JETSKI_MCP_ENV_RESTORE_VARS`,
+		`not set -q AGY_BYOM_HOOK_ACTIVE`,
+	} {
+		if !strings.Contains(fishStr, want) {
+			t.Fatalf("fish hook missing %q:\n%s", want, fishStr)
+		}
+	}
+}
+
+// --- real-shell coverage: zsh RC delivery, ZDOTDIR, space-in-path ---
+
+// installHookAt installs the hook with env.sh under dir (which may contain
+// spaces, like macOS "Application Support") pointing at a /healthz stub.
+func installHookAt(t *testing.T, dir, shell, zdotdir string) fakeGateway {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX env hook only")
+	}
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl not available")
+	}
+	_, cfg := isolateSyncEnv(t)
+	t.Setenv("SHELL", shell)
+	t.Setenv("ZDOTDIR", zdotdir)
+	t.Setenv("AGY_BYOM_CONFIG_DIR", dir)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	cfg.Server.Port = srv.Listener.Addr().(*net.TCPAddr).Port
+
+	if _, err := InstallDesktopHook(cfg); err != nil {
+		t.Fatalf("InstallDesktopHook: %v", err)
+	}
+	return fakeGateway{envPath: filepath.Join(dir, "env.sh"), baseURL: srv.URL, srv: srv}
+}
+
+// TestEnvHookTargetsNonEmptyZDOTDIR proves detectShellRCFiles writes the marker
+// block into $ZDOTDIR (not $HOME) when ZDOTDIR is set — the layout real zsh
+// reads — and that GetDesktopHookStatus reports the same file.
+func TestEnvHookTargetsNonEmptyZDOTDIR(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX env hook only")
+	}
+	dir, _ := isolateSyncEnv(t)
+	zdot := filepath.Join(dir, "zdot dir")
+	if err := os.MkdirAll(zdot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gw := installHookAt(t, filepath.Join(dir, "config dir"), "/bin/zsh", zdot)
+
+	st := GetDesktopHookStatus()
+	if !st.Installed || st.RCFile != filepath.Join(zdot, ".zlogin") {
+		t.Fatalf("hook status = %+v, want installed with RCFile under ZDOTDIR", st)
+	}
+	for _, name := range []string{".zlogin", ".zshrc"} {
+		raw, err := os.ReadFile(filepath.Join(zdot, name))
+		if err != nil {
+			t.Fatalf("%s not written under ZDOTDIR: %v", name, err)
+		}
+		if !strings.Contains(string(raw), hookMarkerBegin) {
+			t.Fatalf("%s missing marker block", name)
+		}
+		if !strings.Contains(string(raw), `"`+gw.envPath+`"`) {
+			t.Fatalf("%s does not quote the space-containing env.sh path: %s", name, raw)
+		}
+	}
+	for _, name := range []string{".zlogin", ".zshrc"} {
+		if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), name)); err == nil {
+			t.Fatalf("HOME/%s written despite non-empty ZDOTDIR", name)
+		}
+	}
+}
+
+// TestEnvHookSpaceInEnvPath quotes the env.sh path like the real macOS install
+// ("~/Library/Application Support/agy-byom/env.sh") and sources it through
+// /bin/sh -c, proving the marker block and SSL_CERT_FILE quoting survive spaces.
+func TestEnvHookSpaceInEnvPath(t *testing.T) {
+	dir, _ := isolateSyncEnv(t)
+	cfgDir := filepath.Join(dir, "Application Support", "agy-byom")
+	gw := installHookAt(t, cfgDir, "/bin/sh", "")
+
+	if !strings.Contains(gw.envPath, " ") {
+		t.Fatalf("test setup lost the space in %q", gw.envPath)
+	}
+	block, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".profile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl not available")
+	}
+	cmd := exec.Command("/bin/sh", "-c", string(block)+`
+printf '%s\n' "$CLOUD_CODE_URL" "$AGY_BYOM_HOOK_ACTIVE"`)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "ANTIGRAVITY_RESOLVING_ENVIRONMENT=1"}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sourcing marker block with space path: %v\n%s", err, out)
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) != 2 || lines[0] != gw.baseURL || lines[1] != "1" {
+		t.Fatalf("space-path hook output = %q", out)
+	}
+}
+
+// runZshRC starts a REAL zsh that loads the installed RC files (login and/or
+// interactive) with a scrubbed environment, and returns the probe variables.
+// Unlike runPOSIXHook this exercises the RC delivery path detectShellRCFiles
+// targets, not just env.sh in isolation.
+func runZshRC(t *testing.T, zsh, home, zdot string, flags []string, vars map[string]string) map[string]string {
+	t.Helper()
+	script := `for v in ` + hookProbeVars + ` SSL_CERT_FILE; do
+  eval "val=\${$v:-}"
+  printf '%s=%s\n' "$v" "$val"
+done`
+	args := append(append([]string{}, flags...), "-c", script)
+	cmd := exec.Command(zsh, args...)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + home,
+		"ZDOTDIR=" + zdot,
+	}
+	for k, v := range vars {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("zsh %v: %v\n%s", flags, err, out)
+	}
+	got := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			got[k] = v
+		}
+	}
+	return got
+}
+
+// TestEnvHookRealZshLoginAndInteractive runs the installed hook through real
+// zsh startup files: login injection, interactive scrub, login+interactive
+// idempotence, and ZDOTDIR precedence over HOME.
+func TestEnvHookRealZshLoginAndInteractive(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX env hook only")
+	}
+	zsh, err := exec.LookPath("zsh")
+	if err != nil {
+		t.Skip("zsh not installed")
+	}
+	dir, _ := isolateSyncEnv(t)
+	home := os.Getenv("HOME")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	zdot := filepath.Join(dir, "zdot dir")
+	if err := os.MkdirAll(zdot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Decoy RC files in HOME: with ZDOTDIR set, zsh must never read them.
+	for _, name := range []string{".zlogin", ".zshrc"} {
+		if err := os.WriteFile(filepath.Join(home, name), []byte("echo HOME-RC-READ >&2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gw := installHookAt(t, filepath.Join(dir, "Application Support", "agy-byom"), zsh, zdot)
+	injected := map[string]string{
+		"CLOUD_CODE_URL":         gw.baseURL,
+		"GOOGLE_GEMINI_BASE_URL": gw.baseURL,
+		"AICODE_ENDPOINT_URL":    gw.baseURL,
+		"GEMINI_API_KEY":         "agy-byom-local",
+		"AGY_BYOM_HOOK_ACTIVE":   "1",
+	}
+
+	t.Run("login injects", func(t *testing.T) {
+		got := runZshRC(t, zsh, home, zdot, []string{"-l"}, map[string]string{
+			"ANTIGRAVITY_RESOLVING_ENVIRONMENT": "1",
+		})
+		for k, want := range injected {
+			if got[k] != want {
+				t.Errorf("%s = %q, want %q", k, got[k], want)
+			}
+		}
+	})
+
+	t.Run("login+interactive sources both RCs without double-inject", func(t *testing.T) {
+		got := runZshRC(t, zsh, home, zdot, []string{"-l", "-i"}, map[string]string{
+			"ANTIGRAVITY_RESOLVING_ENVIRONMENT": "1",
+			"CLOUD_CODE_URL":                    "https://user.example",
+		})
+		if got["CLOUD_CODE_URL"] != gw.baseURL || got["AGY_BYOM_HOOK_ACTIVE"] != "1" {
+			t.Errorf("vars = %v", got)
+		}
+	})
+
+	t.Run("interactive child scrubs", func(t *testing.T) {
+		vars := map[string]string{}
+		for k, v := range injected {
+			vars[k] = v
+		}
+		vars["AGY_BYOM_ORIG_GOOGLE_GEMINI_BASE_URL"] = "https://user.example"
+		got := runZshRC(t, zsh, home, zdot, []string{"-i"}, vars)
+		if got["CLOUD_CODE_URL"] != "" || got["GEMINI_API_KEY"] != "" || got["AGY_BYOM_HOOK_ACTIVE"] != "" {
+			t.Errorf("scrub left vars behind: %v", got)
+		}
+		if got["GOOGLE_GEMINI_BASE_URL"] != "https://user.example" {
+			t.Errorf("original not restored: %v", got)
+		}
+	})
+
+	t.Run("IDE resolve flag routes only Antigravity", func(t *testing.T) {
+		got := runZshRC(t, zsh, home, zdot, []string{"-l"}, map[string]string{
+			"VSCODE_RESOLVING_ENVIRONMENT": "1",
+			"VSCODE_CODE_CACHE_PATH":       ideMacCache,
+		})
+		if got["CLOUD_CODE_URL"] != gw.baseURL || got["AGY_BYOM_HOOK_ACTIVE"] != "1" {
+			t.Errorf("IDE launch not routed: %v", got)
+		}
+		got = runZshRC(t, zsh, home, zdot, []string{"-l"}, map[string]string{
+			"VSCODE_RESOLVING_ENVIRONMENT": "1",
+			"VSCODE_CODE_CACHE_PATH":       "/Users/u/Library/Application Support/Code/CachedData/abc",
+		})
+		if got["CLOUD_CODE_URL"] != "" || got["AGY_BYOM_HOOK_ACTIVE"] != "" {
+			t.Errorf("plain VS Code was routed: %v", got)
+		}
+	})
+}

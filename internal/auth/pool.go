@@ -194,15 +194,11 @@ func (m *SIWCManager) PoolConfig() (PoolConfig, error) {
 // SetPoolConfig validates and persists the pool configuration.
 func (m *SIWCManager) SetPoolConfig(cfg PoolConfig) (PoolConfig, error) {
 	cfg = NormalizePoolConfig(cfg)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	doc, err := m.readStoreLocked()
-	if err != nil {
-		return PoolConfig{}, err
-	}
-	doc.Version = 1
-	doc.Pool = cfg
-	if err := m.writeStoreLocked(doc); err != nil {
+	if err := m.updateStore(func(doc accountStoreFile) (accountStoreFile, error) {
+		doc.Version = 1
+		doc.Pool = cfg
+		return doc, nil
+	}); err != nil {
 		return PoolConfig{}, err
 	}
 	return cfg, nil
@@ -211,98 +207,82 @@ func (m *SIWCManager) SetPoolConfig(cfg PoolConfig) (PoolConfig, error) {
 // SetAccountEnabled enables/disables one account for pool selection. When the
 // active account is disabled, the first enabled account becomes active.
 func (m *SIWCManager) SetAccountEnabled(id string, enabled bool) ([]AccountSummary, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	accounts, err := m.readLocked()
-	if err != nil {
-		return nil, err
-	}
-	found := false
-	for i := range accounts {
-		if accounts[i].ID == id {
-			accounts[i].Disabled = !enabled
-			found = true
-			break
-		}
-	}
-	if !found {
-		return nil, fmt.Errorf("ChatGPT account %q not found", id)
-	}
-	if !enabled {
-		activeUsable := false
-		for _, a := range accounts {
-			if a.Active && !a.Disabled {
-				activeUsable = true
+	if err := m.updateStore(func(doc accountStoreFile) (accountStoreFile, error) {
+		accounts := doc.Accounts
+		found := false
+		for i := range accounts {
+			if accounts[i].ID == id {
+				accounts[i].Disabled = !enabled
+				found = true
 				break
 			}
 		}
-		if !activeUsable {
-			promoted := false
-			for i := range accounts {
-				accounts[i].Active = false
-			}
-			for i := range accounts {
-				if !accounts[i].Disabled {
-					accounts[i].Active = true
-					promoted = true
+		if !found {
+			return doc, fmt.Errorf("ChatGPT account %q not found", id)
+		}
+		if !enabled {
+			activeUsable := false
+			for _, a := range accounts {
+				if a.Active && !a.Disabled {
+					activeUsable = true
 					break
 				}
 			}
-			_ = promoted // all disabled is allowed; pool selection reports it
+			if !activeUsable {
+				for i := range accounts {
+					accounts[i].Active = false
+				}
+				for i := range accounts {
+					if !accounts[i].Disabled {
+						accounts[i].Active = true
+						break // all disabled is allowed; pool selection reports it
+					}
+				}
+			}
 		}
-	}
-	if err := m.writeLocked(accounts); err != nil {
+		return doc, nil
+	}); err != nil {
 		return nil, err
 	}
-	out := make([]AccountSummary, 0, len(accounts))
-	for _, a := range accounts {
-		out = append(out, m.summarizeWithPool(a))
-	}
-	return out, nil
+	return m.List()
 }
 
 // ReorderAccounts assigns Priority 1..N following orderedIDs; accounts not in
 // the list keep their relative order after the listed ones.
 func (m *SIWCManager) ReorderAccounts(orderedIDs []string) ([]AccountSummary, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	accounts, err := m.readLocked()
-	if err != nil {
-		return nil, err
-	}
-	byID := make(map[string]int, len(accounts))
-	for i := range accounts {
-		byID[accounts[i].ID] = i
-	}
-	seen := make(map[string]bool, len(orderedIDs))
-	next := 1
-	for _, id := range orderedIDs {
-		if seen[id] {
-			continue
+	if err := m.updateStore(func(doc accountStoreFile) (accountStoreFile, error) {
+		accounts := doc.Accounts
+		byID := make(map[string]int, len(accounts))
+		for i := range accounts {
+			byID[accounts[i].ID] = i
 		}
-		idx, ok := byID[id]
-		if !ok {
-			return nil, fmt.Errorf("ChatGPT account %q not found", id)
-		}
-		seen[id] = true
-		accounts[idx].Priority = next
-		next++
-	}
-	for i := range accounts {
-		if !seen[accounts[i].ID] {
-			accounts[i].Priority = next
+		seen := make(map[string]bool, len(orderedIDs))
+		next := 1
+		for _, id := range orderedIDs {
+			if seen[id] {
+				continue
+			}
+			idx, ok := byID[id]
+			if !ok {
+				return doc, fmt.Errorf("ChatGPT account %q not found", id)
+			}
+			seen[id] = true
+			accounts[idx].Priority = next
 			next++
 		}
-	}
-	sort.SliceStable(accounts, func(i, j int) bool { return accounts[i].Priority < accounts[j].Priority })
-	if err := m.writeLocked(accounts); err != nil {
+		for i := range accounts {
+			if !seen[accounts[i].ID] {
+				accounts[i].Priority = next
+				next++
+			}
+		}
+		sort.SliceStable(accounts, func(i, j int) bool { return accounts[i].Priority < accounts[j].Priority })
+		doc.Accounts = accounts
+		return doc, nil
+	}); err != nil {
 		return nil, err
 	}
-	out := make([]AccountSummary, 0, len(accounts))
-	for _, a := range accounts {
-		out = append(out, m.summarizeWithPool(a))
-	}
-	return out, nil
+	return m.List()
 }
 
 // ResetCooldown clears cooldown state for one account (or all when id == "").

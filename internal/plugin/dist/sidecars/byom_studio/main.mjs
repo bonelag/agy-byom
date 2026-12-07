@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { SidecarApp, Response } from 'sidecar_sdk';
 
 const GATEWAY = (process.env.AGY_BYOM_URL || 'http://127.0.0.1:24180').replace(/\/+$/, '');
@@ -29,11 +29,24 @@ async function proxyGateway(path, opts = {}, timeoutMs = 20000) {
   }
 }
 
-const HTML = readFileSync(new URL('./ui.html', import.meta.url), 'utf8');
+const HTML_PATH = new URL('./ui.html', import.meta.url);
+let htmlCache = { mtimeMs: -1, html: null };
+
+function loadHTML() {
+  try {
+    const mtimeMs = statSync(HTML_PATH).mtimeMs;
+    if (htmlCache.html === null || mtimeMs !== htmlCache.mtimeMs) {
+      htmlCache = { mtimeMs, html: readFileSync(HTML_PATH, 'utf8') };
+    }
+  } catch (err) {
+    if (htmlCache.html === null) throw err;
+  }
+  return htmlCache.html;
+}
 
 const app = new SidecarApp();
 
-app.page('/', () => new Response(HTML, { contentType: 'text/html; charset=utf-8' }));
+app.page('/', () => new Response(loadHTML(), { contentType: 'text/html; charset=utf-8' }));
 
 app.api('/api/overview', () => proxyGateway('/api/v1/overview'), 'GET');
 app.api('/api/config', () => proxyGateway('/api/v1/config'), 'GET');
@@ -49,7 +62,7 @@ app.api('/api/test-tools', (data) => proxyGateway('/api/v1/providers/test-tools'
 app.api('/api/models', (data) => proxyGateway('/api/v1/providers/models', {
   method: 'POST',
   body: JSON.stringify(data || {}),
-}), 'POST');
+}, 50000), 'POST');
 app.api('/api/detect-local', () => proxyGateway('/api/v1/providers/detect-local'), 'GET');
 app.api('/api/kiro/signin', (data) => proxyGateway('/api/v1/kiro/signin', {
   method: 'POST',
@@ -94,7 +107,7 @@ app.api('/api/chatgpt/remove', (data) => proxyGateway('/api/v1/chatgpt/remove', 
 app.api('/api/chatgpt/models', (data) => proxyGateway('/api/v1/chatgpt/models', {
   method: 'POST',
   body: JSON.stringify(data || {}),
-}), 'POST');
+}, 55000), 'POST');
 app.api('/api/chatgpt/pool', (data) => proxyGateway('/api/v1/chatgpt/pool', {
   method: 'POST',
   body: JSON.stringify(data || {}),
@@ -119,5 +132,6 @@ app.api('/api/chatgpt/usage', (data) => proxyGateway('/api/v1/chatgpt/usage', {
 app.api('/api/antigravity/sync', (data) => proxyGateway('/api/v1/antigravity/sync', { method: 'POST', body: JSON.stringify(data || {}) }), 'POST');
 app.api('/api/metrics/reset', () => proxyGateway('/api/v1/metrics/reset', { method: 'POST', body: '{}' }), 'POST');
 app.api('/api/breaker/reset', () => proxyGateway('/api/v1/breaker/reset', { method: 'POST', body: '{}' }), 'POST');
+app.api('/api/update/check', () => proxyGateway('/api/v1/update/check', { method: 'POST', body: '{}' }, 10000), 'POST');
 
 app.run();

@@ -129,17 +129,24 @@ func (m ModelConfig) SupportsMedia(kind string) bool {
 	return false
 }
 
+type SubagentRouteConfig struct {
+	Model  string `json:"model,omitempty"`
+	Effort string `json:"effort,omitempty"`
+}
+
 type RoutingConfig struct {
-	DefaultModel        string            `json:"defaultModel"`        // "provider/model" or alias
-	TierMap             map[string]string `json:"tierMap"`             // flash, flash_lite, pro -> "provider/model"
-	BackgroundGuard     bool              `json:"backgroundGuard"`     // Detect title/compact/btw -> route to fast model + low effort
-	BackgroundModel     string            `json:"backgroundModel"`     // e.g., "minimax/MiniMax-M3.1-Flash"
-	BackgroundEffort    string            `json:"backgroundEffort"`    // e.g., "minimal"
-	MultimodalAutoRoute bool              `json:"multimodalAutoRoute"` // Auto-route image/video requests to multimodal model
-	MultimodalModel     string            `json:"multimodalModel"`     // e.g., "qwen/qwen4-max"
-	FallbackEnabled     bool              `json:"fallbackEnabled"`
-	FallbackOrder       []string          `json:"fallbackOrder"`      // Ordered list of "provider/model"
-	PromptCacheControl  bool              `json:"promptCacheControl"` // Inject Anthropic ephemeral cache_control breakpoints
+	DefaultModel           string                         `json:"defaultModel"` // "provider/model" or alias
+	TierMap                map[string]string              `json:"tierMap"`      // flash, flash_lite, pro -> "provider/model"
+	SubagentRoutes         map[string]SubagentRouteConfig `json:"subagentRoutes,omitempty"`
+	SubagentRoutingEnabled *bool                          `json:"subagentRoutingEnabled,omitempty"`
+	BackgroundGuard        bool                           `json:"backgroundGuard"`     // Detect title/compact/btw -> route to fast model + low effort
+	BackgroundModel        string                         `json:"backgroundModel"`     // e.g., "minimax/MiniMax-M3.1-Flash"
+	BackgroundEffort       string                         `json:"backgroundEffort"`    // e.g., "minimal"
+	MultimodalAutoRoute    bool                           `json:"multimodalAutoRoute"` // Auto-route image/video requests to multimodal model
+	MultimodalModel        string                         `json:"multimodalModel"`     // e.g., "qwen/qwen4-max"
+	FallbackEnabled        bool                           `json:"fallbackEnabled"`
+	FallbackOrder          []string                       `json:"fallbackOrder"`      // Ordered list of "provider/model"
+	PromptCacheControl     bool                           `json:"promptCacheControl"` // Inject Anthropic ephemeral cache_control breakpoints
 }
 
 type GuardrailConfig struct {
@@ -171,6 +178,22 @@ type AntigravityConfig struct {
 	SyncedModels       []string `json:"syncedModels,omitempty"`
 }
 
+// IsSubagentEffortSupported reports whether a normalized subagent effort can be applied.
+func IsSubagentEffortSupported(effort string) bool {
+	switch effort {
+	case "", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
+		return true
+	default:
+		return false
+	}
+}
+
+func boolPtr(value bool) *bool { return &value }
+
+func (r RoutingConfig) SubagentRoutingActive() bool {
+	return r.SubagentRoutingEnabled == nil || *r.SubagentRoutingEnabled
+}
+
 func DefaultConfig() Config {
 	return Config{
 		SchemaVersion: CurrentSchemaVer,
@@ -185,11 +208,13 @@ func DefaultConfig() Config {
 		},
 		Providers: []ProviderConfig{},
 		Routing: RoutingConfig{
+			SubagentRoutingEnabled: boolPtr(true),
 			TierMap: map[string]string{
 				"flash":      "",
 				"flash_lite": "",
 				"pro":        "",
 			},
+			SubagentRoutes:      map[string]SubagentRouteConfig{},
 			BackgroundGuard:     true,
 			BackgroundEffort:    "minimal",
 			MultimodalAutoRoute: true,

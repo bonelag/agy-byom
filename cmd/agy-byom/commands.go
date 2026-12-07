@@ -50,6 +50,39 @@ var cliPresets = map[string]providerPreset{
 	"kiro":             {ID: "kiro", Name: "Kiro", API: "kiro", Auth: "none", BaseURL: "https://kiro.dev", DefaultModel: "auto", Reasoning: true, ContextWindow: 200000, MaxTokens: 64000},
 }
 
+// notifyGatewayReload asks a running `agy-byom serve` to re-read config.json
+// after the CLI changed it. Without this the daemon keeps its stale in-memory
+// config and would overwrite the CLI's edit on the next Studio save.
+// An offline gateway is a no-op (the next start reads the file); a reachable
+// gateway that refuses the reload only warns, since the file is already saved.
+func notifyGatewayReload(cfg config.Config) {
+	base := antigravity.EndpointBase(cfg)
+	client := &http.Client{Timeout: 5 * time.Second}
+	req, err := http.NewRequest(http.MethodPost, base+"/api/v1/reload", strings.NewReader("{}"))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return // gateway not running: nothing to notify
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return
+	}
+	var payload struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(body, &payload)
+	detail := strings.TrimSpace(payload.Error)
+	if detail == "" {
+		detail = http.StatusText(resp.StatusCode)
+	}
+	fmt.Fprintf(os.Stderr, "! Config saved, but the running gateway did not reload it (HTTP %d: %s). Restart `agy-byom serve` to apply.\n", resp.StatusCode, detail)
+}
+
 func cmdAddProvider(args []string) error {
 	fs := flag.NewFlagSet("add-provider", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "Path to config.json vault")
@@ -161,16 +194,17 @@ func cmdAddProvider(args []string) error {
 
 	var models []config.ModelConfig
 	parts := strings.Split(modelRaw, ",")
-	for idx, rawID := range parts {
+	for _, rawID := range parts {
 		mid := strings.TrimSpace(rawID)
 		if mid == "" {
 			continue
 		}
-		alias := strings.ToLower(strings.ReplaceAll(mid, "/", "-"))
+		alias := config.SanitizeModelAlias(mid)
 		if len(parts) == 1 && strings.TrimSpace(*aliasFlag) != "" {
 			alias = strings.TrimSpace(*aliasFlag)
-		} else if idx > 0 {
-			alias = strings.ToLower(strings.ReplaceAll(mid, "/", "-"))
+			if strings.Contains(alias, "/") {
+				return fmt.Errorf("--alias %q must not contain '/' (it would be read as provider/model)", alias)
+			}
 		}
 		mc := config.ModelConfig{
 			ID:            mid,
@@ -246,6 +280,7 @@ func cmdAddProvider(args []string) error {
 	if err := store.Save(cfg); err != nil {
 		return err
 	}
+	notifyGatewayReload(store.Get())
 
 	var syncSt *antigravity.SyncStatus
 	if *syncFlag {
@@ -287,7 +322,7 @@ func dedupeProviderAliases(cfg config.Config, excludeProviderID, prefix string, 
 		for _, m := range p.Models {
 			a := strings.TrimSpace(m.Alias)
 			if a == "" {
-				a = strings.ToLower(m.ID)
+				a = config.SanitizeModelAlias(m.ID)
 			}
 			used[a] = true
 		}
@@ -295,7 +330,7 @@ func dedupeProviderAliases(cfg config.Config, excludeProviderID, prefix string, 
 	for i := range models {
 		a := strings.TrimSpace(models[i].Alias)
 		if a == "" {
-			a = strings.ToLower(models[i].ID)
+			a = config.SanitizeModelAlias(models[i].ID)
 		}
 		if used[a] {
 			cand := a
@@ -382,7 +417,7 @@ func cmdDetectLocal(args []string) error {
 			for _, mid := range rt.Models {
 				models = append(models, config.ModelConfig{
 					ID:            mid,
-					Alias:         strings.ToLower(strings.ReplaceAll(mid, ":", "-")),
+					Alias:         config.SanitizeModelAlias(mid),
 					Name:          mid,
 					Enabled:       true,
 					Inputs:        []string{"text"},
@@ -419,6 +454,7 @@ func cmdDetectLocal(args []string) error {
 		if err := store.Save(cfg); err != nil {
 			return err
 		}
+		notifyGatewayReload(store.Get())
 		if *syncFlag {
 			if _, serr := antigravity.ApplySync(store.Get()); serr != nil {
 				return serr
@@ -453,12 +489,22 @@ func cmdTestTools(args []string) error {
 	jsonOut := fs.Bool("json", false, "Emit JSON output")
 	_ = fs.Parse(args)
 
+	// fail reports once, in the caller's chosen format, and always exits
+	// non-zero (a --json run used to print an error object and exit 0).
+	fail := func(msg string) error {
+		if *jsonOut {
+			printCLIErrorJSON(msg)
+			return errSilent
+		}
+		return errors.New(msg)
+	}
+
 	if strings.TrimSpace(*providerID) == "" {
-		return errors.New("--provider is required")
+		return fail("--provider is required")
 	}
 	store, err := config.NewStore(*cfgPath)
 	if err != nil {
-		return err
+		return fail(err.Error())
 	}
 	base := antigravity.EndpointBase(store.Get())
 	payload, _ := json.Marshal(map[string]string{
@@ -468,16 +514,34 @@ func cmdTestTools(args []string) error {
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Post(base+"/api/v1/providers/test-tools", "application/json", bytes.NewReader(payload))
 	if err != nil {
-		return fmt.Errorf("gateway offline at %s (start with `agy-byom serve`): %w", base, err)
+		return fail(fmt.Sprintf("gateway offline at %s (start with `agy-byom serve`): %v", base, err))
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	var out map[string]any
+	decodeErr := json.Unmarshal(raw, &out)
 	if *jsonOut {
+		if decodeErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			// Keep stdout a single JSON object even when the gateway answered
+			// with HTML, plain text or an error status.
+			msg := fmt.Sprintf("gateway at %s returned HTTP %d", base, resp.StatusCode)
+			if e, _ := out["error"].(string); e != "" {
+				msg += ": " + e
+			} else if decodeErr != nil {
+				msg += " with a non-JSON body"
+			}
+			printCLIErrorJSON(msg)
+			return errSilent
+		}
 		fmt.Println(string(raw))
+		if ok, _ := out["ok"].(bool); !ok {
+			return errSilent
+		}
 		return nil
 	}
-	var out map[string]any
-	_ = json.Unmarshal(raw, &out)
+	if decodeErr != nil {
+		return fmt.Errorf("gateway at %s returned HTTP %d with a non-JSON body", base, resp.StatusCode)
+	}
 	if ok, _ := out["ok"].(bool); ok {
 		fmt.Printf("✓ Tool-calling probe passed for %v/%v (%vms, called %v)\n", out["providerId"], out["modelId"], out["latencyMs"], out["toolName"])
 		return nil
@@ -485,13 +549,131 @@ func cmdTestTools(args []string) error {
 	return fmt.Errorf("tool-calling probe failed: %v", out["error"])
 }
 
-func cmdChatGPT(args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: agy-byom chatgpt <login|import-codex|status|models|pool|enable|disable|reset-cooldown|use|logout>")
-	}
-	sub := args[0]
-	rest := args[1:]
+func printChatGPTUsage() {
+	fmt.Print(`Usage: agy-byom chatgpt <subcommand> [flags]
 
+Subcommands:
+  login [--mode codex|siwc] [--account id]   Sign in to ChatGPT in a browser
+  import-codex [--file path]                 Import an existing Codex CLI login (~/.codex/auth.json)
+  status                                     List accounts, pool strategy & cooldowns
+  models [--add] [--sync] [--account id]     List subscription models; --add saves them as provider chatgpt-sub
+  pool [--strategy fill-first|round-robin] [--sticky n]
+  enable|disable <account id>                Include/exclude an account in the pool
+  reset-cooldown [account id]                Clear one account's cooldown (or all)
+  use --account id                           Make an account the active one
+  logout --account id                        Remove an account
+
+Flags (accepted before or after the subcommand and its positional arguments):
+  --config path   Path to config.json vault
+  --json          Emit machine-readable JSON
+  -h, --help      Show this help
+`)
+}
+
+// splitFlagArgs separates flags from positional arguments so a FlagSet can be
+// parsed even when the user puts flags last (`chatgpt enable acc-1 --json`),
+// which flag.Parse alone stops at. Flag values may be "--name=value" or
+// "--name value"; the FlagSet tells us which flags take a value.
+func splitFlagArgs(fs *flag.FlagSet, args []string) (flags, positional []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if len(a) < 2 || !strings.HasPrefix(a, "-") {
+			positional = append(positional, a)
+			continue
+		}
+		flags = append(flags, a)
+		name := strings.TrimLeft(a, "-")
+		if strings.Contains(name, "=") {
+			continue
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			// Unknown flag: let flag.Parse produce the error.
+			continue
+		}
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			continue
+		}
+		if i+1 < len(args) {
+			i++
+			flags = append(flags, args[i])
+		}
+	}
+	return flags, positional
+}
+
+// mergeChatGPTModels folds freshly fetched subscription models into the ones
+// already saved on chatgpt-sub. Upstream metadata (context window, reasoning,
+// efforts, inputs) is refreshed, but the user's curation — enabled, alias,
+// roles, name, tags, priority and a chosen default effort — survives, and
+// configured models the subscription stopped listing are kept rather than
+// silently dropped.
+func mergeChatGPTModels(fetched []config.ModelConfig, existing *config.ProviderConfig) []config.ModelConfig {
+	if existing == nil {
+		return fetched
+	}
+	byID := make(map[string]config.ModelConfig, len(existing.Models))
+	for _, m := range existing.Models {
+		byID[m.ID] = m
+	}
+	out := make([]config.ModelConfig, 0, len(fetched)+len(existing.Models))
+	seen := make(map[string]bool, len(fetched))
+	for _, m := range fetched {
+		seen[m.ID] = true
+		if old, ok := byID[m.ID]; ok {
+			m.Enabled = old.Enabled
+			if strings.TrimSpace(old.Alias) != "" {
+				m.Alias = old.Alias
+			}
+			if len(old.Roles) > 0 {
+				m.Roles = append([]string(nil), old.Roles...)
+			}
+			if strings.TrimSpace(old.Name) != "" {
+				m.Name = old.Name
+			}
+			if len(old.Tags) > 0 {
+				m.Tags = append([]string(nil), old.Tags...)
+			}
+			if old.Priority != 0 {
+				m.Priority = old.Priority
+			}
+			if old.SupportsTools {
+				m.SupportsTools = true
+			}
+			// Keep a user-chosen effort only while upstream still offers it.
+			if lvl := strings.TrimSpace(old.Thinking.DefaultLevel); lvl != "" {
+				for _, e := range m.Thinking.Efforts {
+					if strings.EqualFold(e, lvl) {
+						m.Thinking.DefaultLevel = lvl
+						break
+					}
+				}
+			}
+			if old.ContextWindow > m.ContextWindow {
+				m.ContextWindow = old.ContextWindow
+			}
+			if old.MaxTokens > m.MaxTokens {
+				m.MaxTokens = old.MaxTokens
+			}
+			if old.DefaultMaxOut > 0 {
+				m.DefaultMaxOut = min(old.DefaultMaxOut, m.MaxTokens)
+			}
+		}
+		out = append(out, m)
+	}
+	for _, m := range existing.Models {
+		if !seen[m.ID] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func cmdChatGPT(args []string) error {
 	fs := flag.NewFlagSet("chatgpt", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "Path to config.json vault")
 	accountID := fs.String("account", "", "ChatGPT account ID")
@@ -502,7 +684,24 @@ func cmdChatGPT(args []string) error {
 	jsonOut := fs.Bool("json", false, "Emit JSON output")
 	strategyFlag := fs.String("strategy", "", "Pool strategy: fill-first or round-robin")
 	stickyFlag := fs.Int("sticky", 0, "Round-robin sticky limit (consecutive uses per account, 1..50)")
-	_ = fs.Parse(rest)
+
+	flagArgs, positional := splitFlagArgs(fs, args)
+	for _, a := range args {
+		if a == "--help" || a == "-h" {
+			printChatGPTUsage()
+			return nil
+		}
+	}
+	if len(positional) == 0 {
+		printChatGPTUsage()
+		return nil
+	}
+	sub := positional[0]
+	if sub == "help" {
+		printChatGPTUsage()
+		return nil
+	}
+	_ = fs.Parse(append(flagArgs, positional[1:]...))
 
 	store, err := config.NewStore(*cfgPath)
 	if err != nil {
@@ -717,6 +916,13 @@ func cmdChatGPT(args []string) error {
 		}
 		if *addFlag && len(infos) > 0 {
 			cfg := store.Get()
+			var existing *config.ProviderConfig
+			for i := range cfg.Providers {
+				if cfg.Providers[i].ID == "chatgpt-sub" {
+					existing = &cfg.Providers[i]
+					break
+				}
+			}
 			models := make([]config.ModelConfig, 0, len(infos))
 			for _, m := range infos {
 				ctxWindow := m.ContextWindow
@@ -736,12 +942,16 @@ func cmdChatGPT(args []string) error {
 					inputs = []string{"text", "image"}
 				}
 				models = append(models, config.ModelConfig{
-					ID: m.ID, Alias: strings.ToLower(m.ID), Name: m.Name, Enabled: true,
+					ID: m.ID, Alias: config.SanitizeModelAlias(m.ID), Name: m.Name, Enabled: true,
 					Inputs: inputs, Reasoning: m.Reasoning,
 					Thinking:      config.ThinkingConfig{Mode: "anthropic-adaptive", Efforts: efforts, DefaultLevel: defaultLevel},
 					ContextWindow: ctxWindow, MaxTokens: 128000, DefaultMaxOut: 16384, SupportsTools: true,
 				})
 			}
+			// A refresh must not undo the user's curation: keep enabled/alias/
+			// roles (and name/tags/priority) of models already configured, and
+			// keep configured models the subscription no longer lists.
+			models = mergeChatGPTModels(models, existing)
 			dedupeProviderAliases(cfg, "chatgpt-sub", "chatgpt", models)
 			// Default to pool mode (all enabled accounts rotate); an explicit
 			// --account pins the provider to that single account.
@@ -754,20 +964,19 @@ func cmdChatGPT(args []string) error {
 				API: "openai-responses", BaseURL: baseURL,
 				AuthType: "chatgpt-oauth", AccountID: pinnedAccount, Source: "chatgpt", Models: models,
 			}
-			replaced := false
-			for i := range cfg.Providers {
-				if cfg.Providers[i].ID == "chatgpt-sub" {
-					cfg.Providers[i] = prov
-					replaced = true
-					break
-				}
+			if existing != nil {
+				prov.Name = existing.Name
+				prov.CustomHeaders = existing.CustomHeaders
 			}
-			if !replaced {
+			if existing != nil {
+				*existing = prov
+			} else {
 				cfg.Providers = append(cfg.Providers, prov)
 			}
 			if err := store.Save(cfg); err != nil {
 				return err
 			}
+			notifyGatewayReload(store.Get())
 			if *syncFlag {
 				if _, serr := antigravity.ApplySync(store.Get()); serr != nil {
 					return serr

@@ -376,6 +376,43 @@
   .notice-text { color: var(--by-fg-2); margin-top: 2px; line-height: 1.45; }
   .notice-actions { display: flex; align-items: center; gap: 4px; flex: none; align-self: center; }
 
+  /* Update Banner (unobtrusive: hidden unless an update is actually available) */
+  .update-banner {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    border-radius: var(--r-lg);
+    border: 1px solid color-mix(in srgb, var(--by-primary) 28%, transparent);
+    background: var(--by-primary-soft);
+    font-size: var(--text-xs);
+  }
+  .update-banner[hidden] { display: none; }
+  .update-banner-body { flex: 1 1 auto; min-width: 0; }
+  .update-banner-title { font-size: var(--text-sm); font-weight: 600; color: var(--by-fg); line-height: 1.35; }
+  .update-banner-text { color: var(--by-fg-2); margin-top: 2px; line-height: 1.45; }
+  .update-banner-cmd {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+    min-width: 0;
+  }
+  .update-banner-cmd code {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    white-space: nowrap;
+    padding: 3px 6px;
+    border-radius: var(--r-sm);
+    background: var(--by-fill);
+    color: var(--by-fg-2);
+    font-size: var(--text-2xs);
+  }
+  .update-banner-actions { display: flex; align-items: center; gap: 4px; flex: none; align-self: center; }
+
   /* Buttons */
   .btn, .icon-btn, .ghost-btn {
     display: inline-flex;
@@ -1016,6 +1053,17 @@
     color: var(--by-fg-2);
     font-weight: 500;
   }
+  .subagent-grid { display: grid; grid-template-columns: 1fr; gap: 10px; transition: opacity 0.15s ease; }
+  .subagent-grid.is-disabled { opacity: 0.56; }
+  .subagent-mode-row { border: 1px solid var(--by-line); border-radius: var(--r-md); padding: 10px; min-width: 0; }
+  .subagent-mode-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .subagent-mode-name { font-size: var(--text-sm); font-weight: 600; }
+  .subagent-status { min-height: 1.3em; margin-top: 6px; }
+  .subagent-status.warn { color: var(--by-warning); }
+  .subagent-status.err { color: var(--by-error); }
+  .subagent-stats { margin-top: 4px; }
+  .subagent-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  @media (max-width: 460px) { .subagent-mode-row { padding: 8px; } }
 
   .empty-state {
     padding: 20px 16px;
@@ -1341,6 +1389,24 @@
   </header>
 
   <main class="main">
+    <div id="update-banner" class="update-banner" hidden role="status">
+      <div class="update-banner-body">
+        <div class="update-banner-title" id="update-banner-title">Update available</div>
+        <div class="update-banner-text" id="update-banner-text"></div>
+        <div class="update-banner-cmd">
+          <code id="update-banner-cmd"></code>
+          <button type="button" class="btn btn-sm" id="btn-update-copy">Copy</button>
+        </div>
+      </div>
+      <div class="update-banner-actions">
+        <a class="btn btn-sm hidden" id="btn-update-release" href="#" target="_blank" rel="noopener noreferrer">Release notes</a>
+        <button type="button" class="ghost-btn sm" id="btn-update-check" title="Check for updates">Check for updates</button>
+        <button type="button" class="icon-btn" id="btn-update-dismiss" title="Dismiss" aria-label="Dismiss update banner">
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>
+        </button>
+      </div>
+    </div>
+
     <div id="alerts" class="alerts" aria-live="polite">
       <div id="alert-offline" class="notice notice-err hidden" role="alert">
         <div class="notice-body">
@@ -1596,6 +1662,7 @@
       <div class="subview" id="sub-routing" role="tabpanel" aria-labelledby="subbtn-routing">
         <div class="pipe-strip">
           <span class="pipe-node">Background guard</span><span>›</span>
+          <span class="pipe-node">Subagent mode</span><span>›</span>
           <span class="pipe-node">Direct lookup</span><span>›</span>
           <span class="pipe-node">Tier map</span><span>›</span>
           <span class="pipe-node">Multimodal reroute</span><span>›</span>
@@ -1639,6 +1706,23 @@
             <div><div class="toggle-label">Anthropic prompt cache control</div><div class="mut">Sliding ephemeral breakpoints for BYOM models only. Native Google/Claude/GPT caching is never touched.</div></div>
             <label class="switch"><input type="checkbox" id="rt-prompt-cache" aria-label="Anthropic prompt cache control" /><span class="switch-track" aria-hidden="true"></span></label>
           </div>
+        </div>
+
+        <div class="card" id="subagent-routing-card">
+          <div class="ch">
+            <span class="ch-title">Subagent modes <span class="badge b-gray" id="rt-subagent-count">9 modes</span></span>
+          </div>
+          <div class="mut" style="margin-bottom:8px;">Choose an optional BYOM model and effort for recognized subagent requests. Empty means no override; Antigravity keeps its own default. Overrides apply only to BYOM-routed requests; native Google OAuth requests pass through untouched.</div>
+          <div class="toggle-row">
+            <div><div class="toggle-label">Enable subagent routing</div><div class="mut">Turn off to retain selections without applying them.</div></div>
+            <label class="switch"><input type="checkbox" id="rt-subagent-enabled" aria-label="Enable subagent routing" checked /><span class="switch-track" aria-hidden="true"></span></label>
+          </div>
+          <div class="subagent-actions" style="margin:8px 0 12px;">
+            <button type="button" class="btn btn-sm" id="rt-subagent-auto">Auto-assign suggestions</button>
+            <button type="button" class="btn btn-sm" id="rt-subagent-reset">Reset overrides</button>
+          </div>
+          <div class="mut" style="margin-bottom:10px;">Suggestions edit this draft only. Save &amp; Apply to persist; model capabilities are metadata and are not tested here.</div>
+          <div class="subagent-grid" id="rt-subagent-grid"></div>
         </div>
 
         <div class="card">
@@ -1692,6 +1776,14 @@
           <label class="switch"><input type="checkbox" id="agy-unlock-orch" aria-label="Unlock Orchestrator mode" /><span class="switch-track" aria-hidden="true"></span></label>
         </div>
       </div>
+
+      <div class="card">
+        <div class="ch">
+          <span class="ch-title">Version &amp; updates</span>
+          <button type="button" class="btn btn-sm" id="btn-check-update">Check for updates</button>
+        </div>
+        <div class="mut" id="update-status-line">Installed version: —</div>
+      </div>
     </section>
   </main>
 </div>
@@ -1724,6 +1816,7 @@ const state = {
   dirty: false,
   savingConfig: false,
   savingModelKey: '',
+  savingModelEnabled: null,
   restartHintVisible: false,
   restartHintText: '',
   openSettings: {},      // provider ID -> provider drawer open
@@ -1746,6 +1839,12 @@ const state = {
   feedSearch: '',
   lastProvidersSig: '',
   lastFormSig: '',
+  routingFormRendered: false,
+  draftSeq: 0,
+  configWriteSeq: 0,
+  saveOpSeq: 0,
+  loadSeq: 0,
+  lastLoadSettledSeq: 0,
 };
 
 const $ = (s) => document.querySelector(s);
@@ -1895,6 +1994,7 @@ function dismissRestartHint() {
 }
 
 function markDirty(v = true, rerenderCatalog = true) {
+  if (v) state.draftSeq++;
   state.dirty = v;
   const saveBtn = $('#btn-save');
   if (saveBtn) {
@@ -1932,41 +2032,164 @@ async function api(path, method = 'GET', body) {
 }
 
 async function loadAll(preserveDraft = false) {
+  const startedDraftSeq = state.draftSeq;
+  const startedWriteSeq = state.configWriteSeq;
+  const startedLoadSeq = ++state.loadSeq;
   try {
     const skipConfig = (preserveDraft && (state.dirty || state.savingConfig)) && !!state.config;
     const [ov, cfgRes] = await Promise.all([
       api('/api/overview', 'GET'),
       skipConfig ? Promise.resolve(null) : api('/api/config', 'GET'),
     ]);
+    if (startedLoadSeq <= state.lastLoadSettledSeq) return;
+    state.lastLoadSettledSeq = startedLoadSeq;
     state.offline = false;
     state.offlineError = '';
-    state.overview = ov;
-    if (cfgRes && cfgRes.config && !state.savingConfig && !(preserveDraft && state.dirty)) {
+    const writeStillCurrent = startedWriteSeq === state.configWriteSeq;
+    const draftChanged = startedDraftSeq !== state.draftSeq;
+    if (writeStillCurrent) state.overview = ov;
+    const hasDraft = state.dirty || state.savingConfig || draftChanged;
+    if (cfgRes && cfgRes.config && writeStillCurrent && !hasDraft) {
       state.config = cfgRes.config;
-      state.dirty = false;
-      $('#btn-save')?.classList.add('hidden');
+      markDirty(false, false);
     }
-    renderAll(preserveDraft);
+    renderAll(preserveDraft || hasDraft || !writeStillCurrent);
     refreshKiroStatus();
   } catch (err) {
-    state.offline = true;
-    state.offlineError = err.message || 'Gateway unreachable';
-    renderHeaderAndAlerts();
-    if (!preserveDraft) toast(err.message, 'err');
+    if (startedLoadSeq <= state.lastLoadSettledSeq) return;
+    state.lastLoadSettledSeq = startedLoadSeq;
+    if (startedWriteSeq === state.configWriteSeq) {
+      state.offline = true;
+      state.offlineError = err.message || 'Gateway unreachable';
+      renderHeaderAndAlerts();
+      if (!preserveDraft) toast(err.message, 'err');
+    }
   }
 }
 
+/* ---------- Update Notification ---------- */
+const UPDATE_DISMISS_KEY = 'agy-byom-sidecar-dismissed-update';
+const UPDATE_CMD_UNIX = 'curl -fsSL https://raw.githubusercontent.com/minhdevtry/agy-byom/main/get.sh | bash';
+const UPDATE_CMD_WIN = 'irm https://raw.githubusercontent.com/minhdevtry/agy-byom/main/get.ps1 | iex';
+
+function updateInfo() {
+  const info = state.overview && state.overview.update;
+  return info && typeof info === 'object' ? info : null;
+}
+
+function updateCommand() {
+  const nav = window.navigator || {};
+  const probe = String((nav.userAgentData && nav.userAgentData.platform) || nav.platform || nav.userAgent || '');
+  return /win/i.test(probe) ? UPDATE_CMD_WIN : UPDATE_CMD_UNIX;
+}
+
+function dismissedUpdateVersion() {
+  try { return localStorage.getItem(UPDATE_DISMISS_KEY) || ''; } catch { return ''; }
+}
+
+function renderUpdateStatusLine(info) {
+  const el = $('#update-status-line');
+  if (!el) return;
+  const ov = state.overview;
+  const cur = ov && ov.version ? 'v' + String(ov.version).replace(/^v/, '') : '—';
+  let tail = '';
+  if (info && info.updateAvailable === true && info.latestVersion) {
+    tail = ' · v' + String(info.latestVersion).replace(/^v/, '') + ' available';
+  } else if (info && info.error) {
+    tail = ' · update check failed';
+  }
+  el.textContent = 'Installed version: ' + cur + tail;
+}
+
+function renderUpdateBanner() {
+  const el = $('#update-banner');
+  if (!el) return;
+  const info = updateInfo();
+  const latest = String((info && info.latestVersion) || '').trim();
+  renderUpdateStatusLine(info);
+  // Unobtrusive: only shown when a newer release actually exists and was not dismissed.
+  if (!info || info.updateAvailable !== true || !latest || dismissedUpdateVersion() === latest) {
+    el.hidden = true;
+    return;
+  }
+  const current = String(info.currentVersion || '').trim();
+  const title = $('#update-banner-title');
+  if (title) title.textContent = 'Update available: v' + (current || '?') + ' → v' + latest;
+  const text = $('#update-banner-text');
+  if (text) text.textContent = 'A newer agy-byom release is published. Updating keeps provider routing and Antigravity fixes current.';
+  const cmd = $('#update-banner-cmd');
+  if (cmd) cmd.textContent = updateCommand();
+  const link = $('#btn-update-release');
+  if (link) {
+    const url = String(info.releaseUrl || '').trim();
+    link.classList.toggle('hidden', !url);
+    if (url) link.href = url;
+  }
+  el.hidden = false;
+}
+
+async function checkForUpdates() {
+  const buttons = [$('#btn-update-check'), $('#btn-check-update')].filter(Boolean);
+  buttons.forEach((b) => { b.disabled = true; });
+  try {
+    const info = await api('/api/update/check', 'POST');
+    if (state.overview) state.overview.update = info || null;
+    renderUpdateBanner();
+    if (info && info.updateAvailable === true) {
+      toast('Update available: v' + (info.currentVersion || '?') + ' → v' + info.latestVersion);
+    } else if (info && info.error) {
+      toast('Update check failed: ' + info.error, 'err');
+    } else {
+      toast('You are on the latest version.');
+    }
+  } catch (err) {
+    toast(err.message || 'Update check failed', 'err');
+  } finally {
+    buttons.forEach((b) => { b.disabled = false; });
+  }
+}
+
+async function copyUpdateCommand() {
+  const cmd = updateCommand();
+  try {
+    await navigator.clipboard.writeText(cmd);
+    toast('Update command copied.');
+  } catch {
+    toast('Copy failed — copy the command manually.', 'err');
+  }
+}
+
+function dismissUpdateBanner() {
+  const latest = String((updateInfo() && updateInfo().latestVersion) || '').trim();
+  if (latest) {
+    try { localStorage.setItem(UPDATE_DISMISS_KEY, latest); } catch { /* ignore storage errors */ }
+  }
+  renderUpdateBanner();
+}
+
 /* ---------- Header Status & Actionable Alerts ---------- */
+function hasEnabledModelsInConfig() {
+  return (state.config?.providers || []).some((p) => p.enabled && (p.models || []).some((m) => m.enabled));
+}
+
+function needsAntigravityIntegration() {
+  const agyCfg = state.config?.antigravity || {};
+  return hasEnabledModelsInConfig() || !!agyCfg.unlockOrchestrator || (agyCfg.extraOrchestrators || []).length > 0;
+}
+
 function getPendingSyncSummary() {
-  const provs = state.config?.providers || [];
   const agy = state.overview?.antigravity || {};
-  if (!provs.length) return { pending: false, detail: '' };
+  const hasModels = hasEnabledModelsInConfig();
+  if (!needsAntigravityIntegration()) return { pending: false, detail: '' };
   const pendingCount = (agy.pendingKeys || []).length;
-  const hookOk = agy.desktopHook?.installed;
-  const idePending = !!(agy.ide?.installed && !agy.ide?.inSync);
-  if (pendingCount === 0 && hookOk && !idePending) return { pending: false, detail: '' };
+  const hubPendingCount = hasModels ? (agy.hub?.pendingKeys || []).length : 0;
+  const hubPending = !!(hasModels && agy.hub && !agy.hub.inSync);
+  const hookOk = !!agy.desktopHook?.installed;
+  const idePending = !!(hasModels && agy.ide?.installed && !agy.ide?.inSync);
+  if (pendingCount === 0 && !hubPending && hookOk && !idePending) return { pending: false, detail: '' };
   const parts = [];
   if (pendingCount > 0) parts.push(pendingCount + ' model' + (pendingCount === 1 ? '' : 's') + ' pending sync');
+  if (hubPending) parts.push('Hub' + (hubPendingCount > 0 ? ' (' + hubPendingCount + ')' : '') + ' pending sync');
   if (idePending) parts.push('IDE settings pending sync');
   if (!hookOk) parts.push('desktop hook inactive');
   return {
@@ -2050,6 +2273,8 @@ function renderHeaderAndAlerts() {
 
   const anyAlert = [offEl, welEl, penEl, rstEl].some((el) => el && !el.classList.contains('hidden'));
   $('#alerts')?.classList.toggle('hidden', !anyAlert);
+
+  renderUpdateBanner();
 }
 
 /* ---------- Navigation ---------- */
@@ -2127,6 +2352,7 @@ function renderAll(isBackgroundPoll = false) {
 
   renderUsage();
   renderActivity();
+  renderSubagentStats();
   renderIntegration();
   renderChatGPTAccounts();
 
@@ -2148,7 +2374,8 @@ function renderAll(isBackgroundPoll = false) {
       g: state.config.guardrails,
       s: state.config.server,
       a: state.config.antigravity,
-      m: (state.config.providers || []).map((p) => [p.id, (p.models || []).map((m) => [m.id, m.name])]),
+      p: (state.config.providers || []).map((p) => [p.id, p.name, p.enabled, p.api, p.auth, p.accountId, p.baseUrl,
+        (p.models || []).map((m) => [m.id, m.name, m.enabled, m.inputs, m.reasoning, m.thinking])]),
     });
     if (!formBusy && (!isBackgroundPoll || formSig !== state.lastFormSig)) {
       state.lastFormSig = formSig;
@@ -2185,6 +2412,13 @@ function providerKindLabel(p) {
 function renderModelCatalog() {
   const host = $('#models-catalog');
   if (!host) return;
+  const active = document.activeElement;
+  const focusTarget = active && host.contains(active) ? {
+    id: active.id || '',
+    cls: ['cat-en', 'cat-test', 'cat-configure'].find((name) => active.classList?.contains(name)) || '',
+    p: active.dataset?.p || '',
+    m: active.dataset?.m || '',
+  } : null;
   const query = (state.modelSearch || '').trim().toLowerCase();
   const providers = state.config?.providers || [];
   const prefix = state.config?.antigravity?.modelPrefix || '';
@@ -2222,6 +2456,7 @@ function renderModelCatalog() {
       const currentlySynced = syncKeys.includes(label);
       const willRemoveFromSync = currentlySynced && labelOwners.length === 0;
       const isSavingThis = state.savingConfig && state.savingModelKey === key;
+      const checkedEnabled = isSavingThis ? state.savingModelEnabled : m.enabled;
 
       /* Show only exceptions (omit routine synced-state badges) */
       let statusBadge = '';
@@ -2247,7 +2482,7 @@ function renderModelCatalog() {
       const rowDim = (!p.enabled || !m.enabled) ? ' is-dim' : '';
       return '<div class="catalog-row' + rowDim + '">' +
         '<label class="switch">' +
-          '<input type="checkbox" class="cat-en" aria-label="Enable ' + esc(displayName) + ' on ' + esc(p.name || p.id) + '" data-p="' + esc(p.id) + '" data-m="' + esc(m.id) + '" ' + (m.enabled ? 'checked' : '') + (state.savingConfig ? ' disabled' : '') + ' />' +
+          '<input type="checkbox" class="cat-en" aria-label="Enable ' + esc(displayName) + ' on ' + esc(p.name || p.id) + '" data-p="' + esc(p.id) + '" data-m="' + esc(m.id) + '" ' + (checkedEnabled ? 'checked' : '') + (state.savingConfig ? ' disabled' : '') + ' />' +
           '<span class="switch-track" aria-hidden="true"></span>' +
         '</label>' +
         '<span class="cat-name">' + esc(displayName) + '</span>' +
@@ -2309,6 +2544,16 @@ function renderModelCatalog() {
       if (p) runProbe(p, b.dataset.m, b);
     };
   });
+  if (focusTarget) {
+    const target = focusTarget.id
+      ? Array.from(host.querySelectorAll('[id]')).find((element) => element.id === focusTarget.id)
+      : focusTarget.cls
+        ? Array.from(host.querySelectorAll('.' + focusTarget.cls)).find((element) =>
+            (element.dataset?.p || '') === focusTarget.p && (element.dataset?.m || '') === focusTarget.m
+          )
+        : null;
+    if (target && !target.disabled) target.focus({ preventScroll: true });
+  }
 }
 
 async function toggleCatalogModel(pid, mid, checkboxEl) {
@@ -2319,57 +2564,92 @@ async function toggleCatalogModel(pid, mid, checkboxEl) {
 
   const key = pid + '::' + mid;
   const displayName = m.name || m.id;
-  const prevEnabled = !!m.enabled;
+  const prevLocalEnabled = !!m.enabled;
   const nextEnabled = !!checkboxEl.checked;
+  const draftSeqAtStart = state.draftSeq;
+  const op = ++state.saveOpSeq;
 
-  collectRoutingAndSync();
-  m.enabled = nextEnabled;
   state.savingConfig = true;
   state.savingModelKey = key;
+  state.savingModelEnabled = nextEnabled;
   checkboxEl.disabled = true;
   renderModelCatalog();
 
   try {
-    const res = await api('/api/config', 'PUT', state.config);
-    state.config = res.config || state.config;
-    if (res.antigravity) {
-      state.overview = { ...(state.overview || {}), antigravity: res.antigravity };
+    const savedCfg = (await api('/api/config', 'GET'))?.config;
+    const savedProvider = (savedCfg?.providers || []).find((x) => x.id === pid);
+    const savedModel = savedProvider && (savedProvider.models || []).find((x) => x.id === mid);
+    if (!savedModel) {
+      checkboxEl.checked = prevLocalEnabled;
+      toast('This model is not in the saved configuration. Save & Apply your draft changes before toggling it.', 'err');
+      return;
     }
-    state.savingConfig = false;
-    state.savingModelKey = '';
-    markDirty(false, false);
 
-    const changed = extractSettingsChanged(res);
+    savedModel.enabled = nextEnabled;
+    const res = await api('/api/config', 'PUT', savedCfg);
+    state.configWriteSeq++;
+    if (res.antigravity) state.overview = { ...(state.overview || {}), antigravity: res.antigravity };
+
+    const hasDraft = state.dirty || state.draftSeq !== draftSeqAtStart;
+    if (!hasDraft) {
+      state.config = res.config || savedCfg;
+      markDirty(false, false);
+      renderRoutingForm();
+    } else {
+      const draftProvider = (state.config.providers || []).find((x) => x.id === pid);
+      const draftModel = draftProvider && (draftProvider.models || []).find((x) => x.id === mid);
+      if (draftModel && !!draftModel.enabled === prevLocalEnabled) {
+        draftModel.enabled = nextEnabled;
+        const pi = (state.config.providers || []).indexOf(draftProvider);
+        const mi = (draftProvider.models || []).indexOf(draftModel);
+        const card = Array.from(document.querySelectorAll('#providers-list .prov-card')).find(
+          (el) => el.dataset.pid === pid || (pi >= 0 && Number(el.dataset.pi) === pi)
+        );
+        const item = card && Array.from(card.querySelectorAll('.model-item')).find(
+          (el) => el.dataset.mkey === key || (mi >= 0 && Number(el.dataset.mi) === mi)
+        );
+        const mCheckbox = item?.querySelector('.m-en');
+        if (mCheckbox) mCheckbox.checked = nextEnabled;
+      }
+      state.dirty = true;
+      rerenderRoutingFormPreservingDrafts();
+      renderHeaderAndAlerts();
+    }
+
     if (res.syncError) {
       toast('Saved ' + displayName + ', but sync note: ' + res.syncError, 'err');
-    } else if (changed) {
+    } else if (extractSettingsChanged(res)) {
       showRestartHint('Antigravity settings updated. If new or changed models do not appear in the model picker, restart Antigravity (IDE or Desktop App).');
       toast('Applied ' + displayName + '. Restart Antigravity if it does not appear.');
     } else {
       toast('Applied ' + displayName + '.');
     }
-
-    await loadAll(false);
-    renderProviders();
+    await loadAll(state.dirty || state.draftSeq !== draftSeqAtStart);
   } catch (err) {
-    /* Rollback checkbox + model state and mark dirty on failure */
-    m.enabled = prevEnabled;
-    checkboxEl.checked = prevEnabled;
-    state.savingConfig = false;
-    state.savingModelKey = '';
+    const currentProvider = (state.config?.providers || []).find((x) => x.id === pid);
+    const currentModel = currentProvider && (currentProvider.models || []).find((x) => x.id === mid);
+    checkboxEl.checked = currentModel ? !!currentModel.enabled : prevLocalEnabled;
     if (err.offline) {
       state.offline = true;
       state.offlineError = err.message || 'Gateway unreachable';
     }
-    markDirty(true, false);
+    renderHeaderAndAlerts();
     renderModelCatalog();
-    renderProviders();
     toast('Failed to apply ' + displayName + ': ' + err.message, 'err');
   } finally {
-    const ref = Array.from(document.querySelectorAll('#models-catalog .cat-en')).find(
-      (x) => x.dataset.p === pid && x.dataset.m === mid
-    );
-    if (ref) ref.focus();
+    if (state.saveOpSeq === op) {
+      state.savingConfig = false;
+      state.savingModelKey = '';
+      state.savingModelEnabled = null;
+      const active = document.activeElement;
+      const shouldRefocusOrigin = !active || active === document.body ||
+        (active.classList?.contains?.('cat-en') && active.dataset?.p === pid && active.dataset?.m === mid);
+      renderModelCatalog();
+      const ref = Array.from(document.querySelectorAll('#models-catalog .cat-en')).find(
+        (x) => x.dataset.p === pid && x.dataset.m === mid
+      );
+      if (shouldRefocusOrigin && ref && !ref.disabled) ref.focus({ preventScroll: true });
+    }
   }
 }
 
@@ -3253,12 +3533,17 @@ function bindProviderEvents() {
       else if (rExec) m.roles = ['executor'];
       else m.roles = ['none'];
       markDirty(true);
+      rerenderRoutingFormPreservingDrafts();
     };
 
-    card.querySelector('.p-en').addEventListener('change', () => syncProvBody(true));
+    card.querySelector('.p-en').addEventListener('change', () => {
+      syncProvBody(true);
+      rerenderRoutingFormPreservingDrafts();
+    });
     card.querySelectorAll('.prov-body input, .prov-body select').forEach((el) => {
-      el.addEventListener('change', () => syncProvBody(true));
-      el.addEventListener('input', () => syncProvBody(true));
+      const refreshRouteOptions = () => el.matches('.p-name, .p-url, .p-api, .p-auth, .p-account');
+      el.addEventListener('change', () => { syncProvBody(true); if (refreshRouteOptions()) rerenderRoutingFormPreservingDrafts(); });
+      el.addEventListener('input', () => { syncProvBody(true); if (refreshRouteOptions()) rerenderRoutingFormPreservingDrafts(); });
     });
     const provAdvDetails = card.querySelector('.p-adv-details');
     if (provAdvDetails) {
@@ -3272,7 +3557,11 @@ function bindProviderEvents() {
       const mi = Number(item.dataset.mi);
       item.querySelector('.m-en').addEventListener('change', (e) => {
         const p = getP();
-        if (p && p.models[mi]) { p.models[mi].enabled = e.target.checked; markDirty(true); }
+        if (p && p.models[mi]) {
+          p.models[mi].enabled = e.target.checked;
+          markDirty(true);
+          rerenderRoutingFormPreservingDrafts();
+        }
       });
       const advDetails = item.querySelector('.model-adv-details');
       if (advDetails) {
@@ -3330,7 +3619,7 @@ function bindProviderEvents() {
         curP.models.splice(idx, 1);
         markDirty(true);
         renderProviders();
-        renderRoutingForm();
+        rerenderRoutingFormPreservingDrafts();
       };
     });
 
@@ -3369,7 +3658,7 @@ function bindProviderEvents() {
       state.config.providers.splice(idx, 1);
       markDirty(true);
       renderProviders();
-      renderRoutingForm();
+      rerenderRoutingFormPreservingDrafts();
     };
 
     const quickInput = card.querySelector('.m-quick-id');
@@ -3389,7 +3678,7 @@ function bindProviderEvents() {
       quickInput.value = '';
       markDirty(true);
       renderProviders();
-      renderRoutingForm();
+      rerenderRoutingFormPreservingDrafts();
       toast('Added ' + id + '. Click Save & Apply to sync.');
     };
     card.querySelector('.m-quick-add').onclick = quickAdd;
@@ -3422,7 +3711,7 @@ function bindProviderEvents() {
             if (dm && addDiscovered(dm)) {
               markDirty(true);
               renderProviders();
-              renderRoutingForm();
+              rerenderRoutingFormPreservingDrafts();
             }
           };
         });
@@ -3445,7 +3734,7 @@ function bindProviderEvents() {
         for (const dm of disc.models || []) if (addDiscovered(dm)) n++;
         markDirty(true);
         renderProviders();
-        renderRoutingForm();
+        rerenderRoutingFormPreservingDrafts();
         toast(n ? 'Added ' + n + ' model(s). Click Save & Apply.' : 'All discovered models already added.');
       };
       picker.querySelector('.picker-close').onclick = () => {
@@ -3475,22 +3764,107 @@ function bindProviderEvents() {
 }
 
 /* ---------- Routing & Integration Forms ---------- */
+const SUBAGENT_MODES = [
+  { id: 'research', label: 'Research' },
+  { id: 'browser', label: 'Browser' },
+  { id: 'self', label: 'Self' },
+  { id: 'swarm', label: 'Swarm' },
+  { id: 'image-generator', label: 'Image generator' },
+  { id: 'run-workflow', label: 'Run workflow' },
+  { id: 'teamwork', label: 'Teamwork' },
+  { id: 'boost', label: 'Boost' },
+  { id: 'find-skills', label: 'Find skills' },
+];
+const SUBAGENT_MODE_IDS = new Set(SUBAGENT_MODES.map((mode) => mode.id));
+const SUBAGENT_EFFORTS = ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const SUBAGENT_EFFORT_LABELS = { '': 'Antigravity default', off: 'off', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max', ultra: 'ultra' };
+
+function canonicalSubagentMode(key) {
+  const normalized = String(key || '').trim().toLowerCase().replace(/_/g, '-');
+  const canonical = normalized === 'custom' ? 'self' : normalized;
+  return SUBAGENT_MODE_IDS.has(canonical) ? canonical : '';
+}
+
+function subagentRoutesForUI(routes) {
+  const input = routes && typeof routes === 'object' && !Array.isArray(routes) ? routes : {};
+  const output = { ...input };
+  for (const mode of SUBAGENT_MODES) {
+    if (Object.prototype.hasOwnProperty.call(input, mode.id)) continue;
+    const alias = Object.keys(input).find((key) => canonicalSubagentMode(key) === mode.id);
+    if (alias) output[mode.id] = input[alias];
+  }
+  return output;
+}
+
 function modelOptions() {
   const opts = [];
   for (const p of state.config?.providers || []) {
     for (const m of p.models || []) {
-      opts.push({ ref: p.id + '/' + m.id, label: (m.name || m.id) + ' (' + p.id + ')' });
+      const enabled = !!p.enabled && !!m.enabled;
+      opts.push({ ref: p.id + '/' + m.id, label: (m.name || m.id) + ' (' + p.id + ')' + (enabled ? '' : ' — disabled'), enabled, provider: p, model: m });
     }
   }
-  return opts;
+  return opts.sort((a, b) => Number(b.enabled) - Number(a.enabled) || a.label.localeCompare(b.label));
 }
 
-function fillSelect(sel, val) {
+function fillSelect(sel, val, emptyLabel = 'Unset') {
   const opts = modelOptions();
   const hasVal = !val || opts.some((o) => o.ref === val);
-  sel.innerHTML = '<option value="">Unset</option>' +
+  sel.innerHTML = '<option value="">' + esc(emptyLabel) + '</option>' +
     opts.map((o) => '<option value="' + esc(o.ref) + '" ' + (o.ref === val ? 'selected' : '') + '>' + esc(o.label) + '</option>').join('') +
     (hasVal ? '' : '<option value="' + esc(val) + '" selected>' + esc(val) + '</option>');
+}
+
+function setSubagentEffortSelect(sel, effort) {
+  const value = String(effort || '').trim().toLowerCase();
+  sel.innerHTML = SUBAGENT_EFFORTS.map((item) => '<option value="' + esc(item) + '">' + esc(SUBAGENT_EFFORT_LABELS[item]) + '</option>').join('');
+  if (value && !SUBAGENT_EFFORTS.includes(value)) {
+    const legacy = document.createElement('option');
+    legacy.value = value;
+    legacy.textContent = 'Unsupported (' + value + ') — saved';
+    legacy.dataset.legacyUnsupported = '1';
+    sel.appendChild(legacy);
+  }
+  sel.value = value;
+}
+
+function renderSubagentRoutingForm(rt) {
+  const grid = $('#rt-subagent-grid');
+  if (!grid) return;
+  const routes = subagentRoutesForUI(rt.subagentRoutes);
+  $('#rt-subagent-enabled').checked = rt.subagentRoutingEnabled !== false;
+  $('#rt-subagent-count').textContent = SUBAGENT_MODES.length + ' modes';
+  grid.innerHTML = SUBAGENT_MODES.map((mode) =>
+    '<div class="subagent-mode-row" data-mode="' + esc(mode.id) + '">' +
+      '<div class="subagent-mode-head"><span class="subagent-mode-name">' + esc(mode.label) + '</span><span class="badge b-gray" id="rt-subagent-' + esc(mode.id) + '-status">No override</span></div>' +
+      '<div class="grid-2">' +
+        '<div class="field"><label for="rt-subagent-' + esc(mode.id) + '-model">Model override</label><select id="rt-subagent-' + esc(mode.id) + '-model"></select></div>' +
+        '<div class="field"><label for="rt-subagent-' + esc(mode.id) + '-effort">Effort override</label><select id="rt-subagent-' + esc(mode.id) + '-effort"></select></div>' +
+      '</div>' +
+      '<div class="mut subagent-status" id="rt-subagent-' + esc(mode.id) + '-note"></div>' +
+      '<div class="mut mono subagent-stats" id="rt-subagent-' + esc(mode.id) + '-stats">No requests recorded.</div>' +
+    '</div>'
+  ).join('');
+  for (const mode of SUBAGENT_MODES) {
+    const route = routes[mode.id] && typeof routes[mode.id] === 'object' ? routes[mode.id] : {};
+    fillSelect($('#rt-subagent-' + mode.id + '-model'), route.model || '', 'Antigravity default — no override');
+    setSubagentEffortSelect($('#rt-subagent-' + mode.id + '-effort'), route.effort || '');
+  }
+  updateSubagentGridEnabled();
+  renderSubagentDiagnostics();
+  renderSubagentStats();
+}
+
+function updateSubagentGridEnabled() {
+  const enabled = $('#rt-subagent-enabled')?.checked !== false;
+  ['#rt-subagent-auto', '#rt-subagent-reset'].forEach((selector) => {
+    const btn = $(selector);
+    if (btn) btn.disabled = !enabled;
+  });
+  const grid = $('#rt-subagent-grid');
+  if (!grid) return;
+  grid.classList.toggle('is-disabled', !enabled);
+  grid.querySelectorAll('select').forEach((select) => { select.disabled = !enabled; });
 }
 
 function renderRoutingForm() {
@@ -3525,10 +3899,197 @@ function renderRoutingForm() {
   $('#agy-prefix').value = agy.modelPrefix || '';
   $('#agy-ide-settings-path').value = agy.ideSettingsPath || '';
   $('#agy-unlock-orch').checked = !!agy.unlockOrchestrator;
+  renderSubagentRoutingForm(rt);
+  state.routingFormRendered = true;
+}
+
+function subagentStatsByMode() {
+  const stats = state.overview?.summary?.bySubagent;
+  const out = new Map();
+  if (!Array.isArray(stats)) return out;
+  for (const item of stats) {
+    const mode = canonicalSubagentMode(item?.mode);
+    if (mode) out.set(mode, item);
+  }
+  return out;
+}
+
+function renderSubagentStats() {
+  const stats = subagentStatsByMode();
+  for (const mode of SUBAGENT_MODES) {
+    const host = $('#rt-subagent-' + mode.id + '-stats');
+    if (!host) continue;
+    const item = stats.get(mode.id);
+    if (!item || !Number(item.requests)) {
+      host.textContent = 'No requests recorded.';
+      continue;
+    }
+    let text = Number(item.requests) + ' requests · ' + Number(item.errors || 0) + ' errors · ' + Number(item.avgLatencyMs || 0) + ' ms avg';
+    if (item.lastRequestAt) {
+      const date = new Date(item.lastRequestAt);
+      const when = Number.isNaN(date.getTime()) ? '' : date.toLocaleString();
+      const latest = [item.lastModelRef, item.lastEffort].filter(Boolean).join(' · ');
+      text += ' · Latest: ' + [latest, when].filter(Boolean).join(' · ');
+    }
+    host.textContent = text;
+  }
+}
+
+function renderSubagentDiagnostics() {
+  const options = modelOptions();
+  const byRef = new Map(options.map((item) => [item.ref, item]));
+  const enabled = $('#rt-subagent-enabled')?.checked !== false;
+  for (const mode of SUBAGENT_MODES) {
+    const modelSel = $('#rt-subagent-' + mode.id + '-model');
+    const effortSel = $('#rt-subagent-' + mode.id + '-effort');
+    const badge = $('#rt-subagent-' + mode.id + '-status');
+    const note = $('#rt-subagent-' + mode.id + '-note');
+    if (!modelSel || !effortSel || !badge || !note) continue;
+    const ref = modelSel.value;
+    const effort = effortSel.value;
+    const picked = byRef.get(ref);
+    const warnings = [];
+    if (ref && !picked) warnings.push('Selected model is missing from configured providers; requests will fall back without this model override.');
+    else if (picked && !picked.enabled) warnings.push('Selected provider or model is disabled.');
+    if (picked && effort) {
+      const reasoning = !!picked.model.reasoning || !!(picked.model.thinking?.mode && picked.model.thinking.mode !== 'off');
+      const declared = Array.isArray(picked.model.thinking?.efforts) ? picked.model.thinking.efforts.map((x) => String(x).toLowerCase()) : [];
+      if (reasoning && declared.length && !declared.includes(effort)) warnings.push('Effort “' + effort + '” is not in this model’s declared effort list.');
+      else if (!reasoning && effort !== 'off') warnings.push('This model is not declared as a reasoning model; effort overrides may have no effect.');
+    }
+    if (picked && mode.id === 'browser' && !(picked.model.inputs || []).includes('image')) {
+      warnings.push('Browser requests may include screenshots, but this model is declared text-only.');
+    }
+    if (picked && mode.id === 'image-generator') {
+      if (!(picked.model.inputs || []).includes('image')) warnings.push('This model is declared text-only and may not accept reference images.');
+      warnings.push('Image input alone does not verify image-generation output support.');
+    }
+    if (effortSel.options) {
+      const selected = Array.from(effortSel.options).find((option) => option.value === effort);
+      if (selected?.dataset?.legacyUnsupported === '1') warnings.push('Unsupported saved effort; choose a supported value before saving.');
+    }
+    badge.textContent = !enabled ? 'Routing off' : (warnings.length ? 'Check capabilities' : (ref || effort ? 'Draft override' : 'No override'));
+    badge.className = 'badge ' + (!enabled ? 'b-gray' : warnings.length ? 'b-warn' : (ref || effort ? 'b-primary' : 'b-gray'));
+    note.className = 'mut subagent-status' + (warnings.length ? ' warn' : '');
+    note.textContent = warnings.length ? warnings.join(' ') : (!enabled ? 'Routing is off; saved selections are retained.' : (!ref && effort ? 'Effort override applies to routed BYOM requests; native passthrough stays untouched.' : (ref || effort ? 'Capability checks use configured metadata only.' : 'Antigravity default; no override will be sent.')));
+  }
+}
+
+function suggestedSubagentRoute(mode, options, stats) {
+  const candidates = options.filter((item) => item.enabled);
+  if (!candidates.length) return { model: '', effort: '' };
+  const prior = stats.get(mode.id)?.lastModelRef || '';
+  const needsImage = mode.id === 'browser' || mode.id === 'image-generator';
+  const wantsReasoning = mode.id === 'research' || mode.id === 'boost';
+  const wantsLight = mode.id === 'find-skills';
+  const scoreModel = (item) => {
+    const m = item.model;
+    const text = [m.id, m.alias, m.name, item.provider.id, item.provider.name].join(' ').toLowerCase();
+    const hasImage = (m.inputs || []).includes('image');
+    let score = item.ref === prior ? 18 : 0;
+    if (needsImage && hasImage) score += 100;
+    if (wantsReasoning) {
+      if (m.reasoning || (m.thinking && m.thinking.mode && m.thinking.mode !== 'off')) score += 45;
+      if (/\b(pro|opus|reason|thinking|deep|max|gpt-5|o[134])\b/.test(text)) score += 35;
+    }
+    if (wantsLight) {
+      if (/\b(mini|flash|haiku|small|fast|lite|nano|instant)\b/.test(text)) score += 75;
+      score -= Math.min(Number(m.contextWindow || 0) / 20000, 40);
+      if (Number(m.maxTokens || 0) > 0) score -= Math.min(Number(m.maxTokens) / 10000, 10);
+    }
+    if (!needsImage && !wantsLight && !wantsReasoning && /\b(pro|reason|thinking|deep|gpt-5|opus)\b/.test(text)) score += 12;
+    return score;
+  };
+  const selected = candidates.slice().sort((a, b) => scoreModel(b) - scoreModel(a) || a.label.localeCompare(b.label))[0];
+  if (!selected) return { model: '', effort: '' };
+  const desired = mode.id === 'find-skills' || mode.id === 'browser' ? 'minimal' : (wantsReasoning ? 'high' : 'medium');
+  const reasoning = !!selected.model.reasoning || !!(selected.model.thinking?.mode && selected.model.thinking.mode !== 'off');
+  let effort = reasoning ? desired : '';
+  const declared = Array.isArray(selected.model.thinking?.efforts) ? selected.model.thinking.efforts.map((x) => String(x).toLowerCase()) : [];
+  if (reasoning && declared.length && !declared.includes(desired)) {
+    const preference = desired === 'high' ? ['high', 'medium', 'low', 'minimal', 'xhigh', 'max', 'ultra', 'off'] : ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'off'];
+    effort = preference.find((candidate) => declared.includes(candidate)) || desired;
+  }
+  return { model: selected.ref, effort };
+}
+
+function autoAssignSubagentRoutes() {
+  const options = modelOptions();
+  const stats = subagentStatsByMode();
+  for (const mode of SUBAGENT_MODES) {
+    const route = suggestedSubagentRoute(mode, options, stats);
+    const model = $('#rt-subagent-' + mode.id + '-model');
+    const effort = $('#rt-subagent-' + mode.id + '-effort');
+    if (model) model.value = route.model;
+    if (effort) setSubagentEffortSelect(effort, route.effort);
+  }
+  renderSubagentDiagnostics();
+  markDirty(true);
+}
+
+function resetSubagentRoutes() {
+  for (const mode of SUBAGENT_MODES) {
+    const model = $('#rt-subagent-' + mode.id + '-model');
+    const effort = $('#rt-subagent-' + mode.id + '-effort');
+    if (model) model.value = '';
+    if (effort) setSubagentEffortSelect(effort, '');
+  }
+  renderSubagentDiagnostics();
+  markDirty(true);
+}
+
+function validateSubagentEffortSelections() {
+  for (const mode of SUBAGENT_MODES) {
+    const sel = $('#rt-subagent-' + mode.id + '-effort');
+    if (!sel) continue;
+    const selected = sel.options ? Array.from(sel.options).find((option) => option.value === sel.value) : null;
+    if (selected?.dataset?.legacyUnsupported === '1') return { mode, select: sel, effort: sel.value };
+  }
+  return null;
+}
+
+function captureRoutingFormValues() {
+  const values = {};
+  const activeId = document.activeElement?.id || '';
+  ['#sub-routing', '#sub-integration'].forEach((selector) => {
+    $(selector)?.querySelectorAll('input, select, textarea').forEach((el) => {
+      if (!el.id) return;
+      values[el.id] = el.type === 'checkbox' ? { checked: el.checked } : { value: el.value };
+    });
+  });
+  return { values, activeId };
+}
+
+function rerenderRoutingFormPreservingDrafts() {
+  if (!state.routingFormRendered) {
+    renderRoutingForm();
+    return;
+  }
+  const snapshot = captureRoutingFormValues();
+  renderRoutingForm();
+  for (const [id, saved] of Object.entries(snapshot.values)) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    if (Object.prototype.hasOwnProperty.call(saved, 'checked')) el.checked = saved.checked;
+    else if (el.tagName === 'SELECT' && /^rt-subagent-.+-effort$/.test(id)) setSubagentEffortSelect(el, saved.value);
+    else {
+      if (el.tagName === 'SELECT' && saved.value && !Array.from(el.options).some((option) => option.value === saved.value)) {
+        const option = document.createElement('option');
+        option.value = saved.value;
+        option.textContent = saved.value;
+        el.appendChild(option);
+      }
+      el.value = saved.value;
+    }
+  }
+  updateSubagentGridEnabled();
+  renderSubagentDiagnostics();
+  renderSubagentStats();
+  if (snapshot.activeId) document.getElementById(snapshot.activeId)?.focus();
 }
 
 function collectRoutingAndSync() {
-  if (!state.config) return;
+  if (!state.config || !state.routingFormRendered) return;
   state.config.routing = state.config.routing || {};
   state.config.guardrails = state.config.guardrails || {};
   state.config.server = state.config.server || {};
@@ -3536,7 +4097,8 @@ function collectRoutingAndSync() {
 
   const rt = state.config.routing;
   rt.defaultModel = $('#rt-default').value;
-  rt.tierMap = { flash: $('#rt-flash').value, flash_lite: $('#rt-flash-lite').value, pro: $('#rt-pro').value };
+  const rawTierMap = rt.tierMap && typeof rt.tierMap === 'object' && !Array.isArray(rt.tierMap) ? rt.tierMap : {};
+  rt.tierMap = { ...rawTierMap, flash: $('#rt-flash').value, flash_lite: $('#rt-flash-lite').value, pro: $('#rt-pro').value };
   rt.backgroundGuard = $('#rt-bg-guard').checked;
   rt.backgroundModel = $('#rt-bg-model').value;
   rt.backgroundEffort = $('#rt-bg-effort').value;
@@ -3545,6 +4107,15 @@ function collectRoutingAndSync() {
   rt.fallbackEnabled = $('#rt-fallback-enabled').checked;
   rt.fallbackOrder = $('#rt-fallback-order').value.split('\n').map((s) => s.trim()).filter(Boolean);
   rt.promptCacheControl = $('#rt-prompt-cache').checked;
+  rt.subagentRoutingEnabled = $('#rt-subagent-enabled').checked;
+  const rawRoutes = rt.subagentRoutes && typeof rt.subagentRoutes === 'object' && !Array.isArray(rt.subagentRoutes) ? rt.subagentRoutes : {};
+  const nextRoutes = Object.fromEntries(Object.entries(rawRoutes).filter(([key]) => !canonicalSubagentMode(key)));
+  for (const mode of SUBAGENT_MODES) {
+    const model = $('#rt-subagent-' + mode.id + '-model')?.value || '';
+    const effort = $('#rt-subagent-' + mode.id + '-effort')?.value || '';
+    if (model || effort) nextRoutes[mode.id] = { model, effort };
+  }
+  rt.subagentRoutes = nextRoutes;
 
   const gd = state.config.guardrails;
   gd.maxRequestsPerMinute = Number($('#gd-rpm').value) || 0;
@@ -3568,7 +4139,7 @@ function renderActivity() {
     if (state.feedQF === 'cached' && !(r.cacheReadTokens > 0)) return false;
     if (state.feedQF === 'reroute' && r.routeReason === 'direct') return false;
     if (!state.feedSearch) return true;
-    const hay = (r.requestedModel + ' ' + r.modelRef + ' ' + r.routeReason + ' ' + r.statusCode + ' ' + (r.accountId || '') + ' ' + (r.error || '')).toLowerCase();
+    const hay = (r.requestedModel + ' ' + r.modelRef + ' ' + r.routeReason + ' ' + (r.subagentMode || '') + ' ' + r.statusCode + ' ' + (r.accountId || '') + ' ' + (r.error || '')).toLowerCase();
     return hay.includes(state.feedSearch.toLowerCase());
   });
   $('#feed-list').innerHTML = list.map((r) => {
@@ -3581,6 +4152,7 @@ function renderActivity() {
         '<div style="min-width:0;"><code>' + esc(r.requestedModel) + '</code> › <strong>' + esc(r.modelRef) + '</strong></div>' +
         '<div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">' +
           '<span class="badge ' + rc + '">' + esc(r.routeReason) + '</span>' +
+          (r.subagentMode ? '<span class="badge b-gray" title="Recognized subagent mode">Mode: ' + esc(r.subagentMode) + '</span>' : '') +
           (r.accountId ? '<span class="badge b-gray" title="ChatGPT account">' + esc(String(r.accountId).replace(/^chatgpt-codex-/, 'acct:')) + '</span>' : '') +
           (r.effort ? '<span class="badge b-gray">' + esc(r.effort) + '</span>' : '') +
           '<span class="badge ' + sc + '">' + statusNum + '</span>' +
@@ -3601,19 +4173,38 @@ function renderIntegration() {
   if (!agy) return;
   const dh = agy.desktopHook || {};
   const ide = agy.ide || {};
+  const hub = agy.hub || {};
+  const hasModels = hasEnabledModelsInConfig();
+  const needsHook = needsAntigravityIntegration();
   const syncedLen = (agy.syncedKeys || []).length;
   const pendingLen = (agy.pendingKeys || []).length;
-  const dBadge = dh.installed ? '<span class="badge b-ok">Desktop hook active</span>' : '<span class="badge b-warn">Desktop hook inactive</span>';
-  const cBadge = pendingLen === 0 && syncedLen > 0
-    ? '<span class="badge b-ok">CLI: ' + syncedLen + ' synced</span>'
-    : '<span class="badge b-warn">CLI: ' + pendingLen + ' pending</span>';
+  const hubSyncedLen = (hub.syncedKeys || []).length;
+  const hubPendingLen = (hub.pendingKeys || []).length;
+  const dBadge = dh.installed
+    ? '<span class="badge b-ok">Desktop hook active</span>'
+    : needsHook
+      ? '<span class="badge b-warn">Desktop hook inactive</span>'
+      : '<span class="badge b-gray">Desktop hook idle</span>';
+  const cBadge = !hasModels && pendingLen === 0
+    ? '<span class="badge b-gray">CLI: no active models</span>'
+    : pendingLen === 0 && syncedLen > 0
+      ? '<span class="badge b-ok">CLI: ' + syncedLen + ' synced</span>'
+      : '<span class="badge b-warn">CLI: ' + pendingLen + ' pending</span>';
+  const hBadge = !hasModels && hubPendingLen === 0
+    ? '<span class="badge b-gray">Hub: no active models</span>'
+    : hub.inSync
+      ? '<span class="badge b-ok">Hub: ' + hubSyncedLen + ' synced</span>'
+      : '<span class="badge b-warn">Hub: ' + hubPendingLen + ' pending</span>';
   const iBadge = !ide.installed
     ? '<span class="badge b-gray">IDE not detected</span>'
-    : ide.inSync ? '<span class="badge b-ok">IDE synced</span>' : '<span class="badge b-warn">IDE pending</span>';
+    : !hasModels
+      ? '<span class="badge b-gray">IDE: no active models</span>'
+      : ide.inSync ? '<span class="badge b-ok">IDE synced</span>' : '<span class="badge b-warn">IDE pending</span>';
   $('#sync-status-box').innerHTML =
-    '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">' + dBadge + cBadge + iBadge + '</div>' +
+    '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">' + dBadge + cBadge + hBadge + iBadge + '</div>' +
     '<div class="mut">Hook: <code>' + esc(dh.rcFile || dh.envFile || '—') + '</code></div>' +
-    '<div class="mut">Settings: <code>' + esc(agy.settingsPath || '—') + '</code>' + (agy.backupExists ? ' · .agy-byom.bak present' : '') + '</div>' +
+    '<div class="mut">CLI: <code>' + esc(agy.settingsPath || '—') + '</code>' + (agy.backupExists ? ' · .agy-byom.bak present' : '') + '</div>' +
+    (hub.settingsPath ? '<div class="mut">Hub: <code>' + esc(hub.settingsPath) + '</code>' + (!hub.settingsExists ? ' · not created yet' : '') + (hub.backupExists ? ' · .agy-byom.bak present' : '') + '</div>' : '') +
     (ide.installed ? '<div class="mut">IDE: <code>' + esc(ide.settingsPath || '—') + '</code>' + (ide.backupExists ? ' · .agy-byom.bak present' : '') + (ide.note ? ' · ' + esc(ide.note) : '') + '</div>' : '') +
     '<div class="mut" style="margin-top:6px;">Native Google, Claude, and GPT models stay untouched; only BYOM entries are appended. If newly synced models do not appear, restart Antigravity.</div>';
   $('#agy-snippet').textContent = JSON.stringify({ modelProvider: 'gemini', customModelsConfig: { customModels: agy.snippet || [] } }, null, 2);
@@ -3622,44 +4213,60 @@ function renderIntegration() {
 /* ---------- Save, Sync & Probes ---------- */
 async function saveConfig() {
   if (!state.config || state.savingConfig) return false;
+  const bad = validateSubagentEffortSelections();
+  if (bad) {
+    toast('Cannot save: ' + bad.mode.label + ' has unsupported saved effort “' + bad.effort + '”. Choose a supported effort first.', 'err');
+    markDirty(true, false);
+    setTab('more', 'routing');
+    bad.select?.focus?.();
+    return false;
+  }
   collectRoutingAndSync();
   const btn = $('#btn-save');
   const pendingBtn = $('#btn-pending-apply');
+  const op = ++state.saveOpSeq;
   state.savingConfig = true;
   if (btn) btn.disabled = true;
   if (pendingBtn) pendingBtn.disabled = true;
   try {
+    const saveDraftSeq = state.draftSeq;
     const res = await api('/api/config', 'PUT', state.config);
-    state.config = res.config || state.config;
-    if (res.antigravity) {
-      state.overview = { ...(state.overview || {}), antigravity: res.antigravity };
-    }
-    state.savingConfig = false;
-    markDirty(false, false);
-
-    const changed = extractSettingsChanged(res);
-    if (res.syncError) {
-      toast('Saved config. Antigravity sync note: ' + res.syncError, 'err');
-    } else if (res.synced) {
-      if (changed) {
-        showRestartHint('Antigravity settings updated. If new or changed models do not appear in the model picker, restart Antigravity (IDE or Desktop App).');
-        toast('Saved & applied. Restart Antigravity if models do not appear.');
-      } else {
-        toast('Saved & applied.');
-      }
+    state.configWriteSeq++;
+    if (res.antigravity) state.overview = { ...(state.overview || {}), antigravity: res.antigravity };
+    const hasNewerDraft = state.draftSeq !== saveDraftSeq;
+    if (hasNewerDraft) {
+      state.dirty = true;
+      renderHeaderAndAlerts();
+      toast('Earlier changes were saved; newer edits remain in the draft. Save & Apply again to persist them.');
     } else {
-      toast('Saved configuration.');
+      state.config = res.config || state.config;
+      markDirty(false, false);
+      const changed = extractSettingsChanged(res);
+      if (res.syncError) {
+        toast('Saved config. Antigravity sync note: ' + res.syncError, 'err');
+      } else if (res.synced) {
+        if (changed) {
+          showRestartHint('Antigravity settings updated. If new or changed models do not appear in the model picker, restart Antigravity (IDE or Desktop App).');
+          toast('Saved & applied. Restart Antigravity if models do not appear.');
+        } else {
+          toast('Saved & applied.');
+        }
+      } else {
+        toast('Saved configuration.');
+      }
     }
-    await loadAll(false);
+    await loadAll(hasNewerDraft);
     return true;
   } catch (err) {
-    state.savingConfig = false;
     toast('Save failed: ' + err.message, 'err');
     return false;
   } finally {
-    state.savingConfig = false;
-    if (btn) btn.disabled = false;
-    if (pendingBtn) pendingBtn.disabled = false;
+    if (state.saveOpSeq === op) {
+      state.savingConfig = false;
+      if (btn) btn.disabled = false;
+      if (pendingBtn) pendingBtn.disabled = false;
+      renderModelCatalog();
+    }
   }
 }
 
@@ -3920,7 +4527,7 @@ async function detectLocalRuntimes(btn) {
     }
     markDirty(true);
     renderProviders();
-    renderRoutingForm();
+    rerenderRoutingFormPreservingDrafts();
     toast('Detected ' + rts.length + ' local runtime(s). Click Save & Apply.');
   } catch (err) {
     toast('Detect failed: ' + err.message, 'err');
@@ -3963,6 +4570,15 @@ async function fetchModelsForProvider(pi, btn) {
 function addProviderPreset(kind) {
   if (!state.config) { toast('Gateway offline — cannot add provider yet.', 'err'); return; }
   const n = state.config.providers.length + 1;
+  const usedIds = new Set((state.config.providers || []).map((x) => String(x.id || '').toLowerCase()));
+  let kiroId = 'kiro';
+  let kiroName = 'Kiro';
+  if (usedIds.has(kiroId)) {
+    let k = 2;
+    while (usedIds.has('kiro-' + k)) k++;
+    kiroId = 'kiro-' + k;
+    kiroName = 'Kiro ' + k;
+  }
   const presets = {
     anthropic: { id: 'anthropic-' + n, name: 'Anthropic ' + n, api: 'anthropic-messages', auth: 'apiKey', baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' },
     openai: { id: 'openai-' + n, name: 'OpenAI ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4.1' },
@@ -3976,7 +4592,7 @@ function addProviderPreset(kind) {
     qwen: { id: 'qwen-' + n, name: 'Qwen / DashScope ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', model: 'qwen-max' },
     zai: { id: 'zai-' + n, name: 'Z.ai / GLM ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://api.z.ai/api/paas/v4', model: 'glm-5.3' },
     kimi: { id: 'kimi-' + n, name: 'Moonshot / Kimi ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://api.moonshot.ai/v1', model: 'kimi-k2.5' },
-    kiro: { id: 'kiro', name: 'Kiro', api: 'kiro', auth: 'none', baseUrl: 'https://kiro.dev', model: 'auto', maxTokens: 64000 },
+    kiro: { id: kiroId, name: kiroName, api: 'kiro', auth: 'none', baseUrl: 'https://kiro.dev', model: 'auto', maxTokens: 64000 },
     ollama: { id: 'ollama-' + n, name: 'Ollama (Local) ' + n, api: 'openai-compatible', auth: 'none', baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3.3' },
     lmstudio: { id: 'lmstudio-' + n, name: 'LM Studio (Local) ' + n, api: 'openai-compatible', auth: 'none', baseUrl: 'http://127.0.0.1:1234/v1', model: 'local-model' },
   };
@@ -3993,7 +4609,7 @@ function addProviderPreset(kind) {
   state.openSettings[p.id] = true;
   markDirty(true);
   renderProviders();
-  renderRoutingForm();
+  rerenderRoutingFormPreservingDrafts();
 }
 
 async function refreshKiroStatus() {
@@ -4079,6 +4695,11 @@ function init() {
   $('#btn-connect-models').onclick = () => { setTab('connect'); $('#connect-api-heading')?.focus(); };
   $('#btn-pending-apply').onclick = (e) => applyAntigravitySync(e.currentTarget);
   $('#btn-dismiss-restart').onclick = dismissRestartHint;
+
+  $('#btn-update-check').onclick = checkForUpdates;
+  $('#btn-check-update').onclick = checkForUpdates;
+  $('#btn-update-copy').onclick = copyUpdateCommand;
+  $('#btn-update-dismiss').onclick = dismissUpdateBanner;
 
   $('#btn-add-provider').onclick = () => addProviderPreset($('#preset-select').value);
   $('#btn-detect-local').onclick = (e) => detectLocalRuntimes(e.currentTarget);
@@ -4263,25 +4884,39 @@ function init() {
       if (!list.length) { toast('No subscription models returned.', 'err'); return; }
       const isCodex = (res.authMode || res.account?.authMode) === 'codex';
       const defaultCtx = isCodex ? 272000 : 400000;
+      const idx = state.config.providers.findIndex((p) => p.id === 'chatgpt-sub');
+      const existing = idx >= 0 ? state.config.providers[idx] : null;
+      const existingById = new Map((existing?.models || []).map((m) => [m.id, m]));
       const batchUsed = new Set();
+      for (const m of existing?.models || []) {
+        if (m.alias) batchUsed.add(String(m.alias).toLowerCase());
+      }
       const models = list.map((m) => {
+        const prev = existingById.get(m.id);
         const efforts = (m.reasoningEfforts && m.reasoningEfforts.length) ? m.reasoningEfforts : ['low', 'medium', 'high'];
-        return {
-          id: m.id, alias: uniqueAlias(m.id, 'chatgpt-sub', batchUsed), name: m.name || m.id, enabled: true,
+        const merged = {
+          id: m.id,
+          alias: prev?.alias || uniqueAlias(m.id, 'chatgpt-sub', batchUsed),
+          name: prev?.name || m.name || m.id,
+          enabled: prev ? prev.enabled !== false : true,
           inputs: (m.inputs && m.inputs.length) ? m.inputs : ['text', 'image'],
           reasoning: m.reasoning !== false,
           thinking: { mode: 'anthropic-adaptive', efforts, defaultLevel: m.defaultEffort || 'medium' },
           contextWindow: m.contextWindow || defaultCtx, maxTokens: 128000, defaultMaxOut: 16384, supportsTools: true,
         };
+        if (Array.isArray(prev?.roles)) merged.roles = [...prev.roles];
+        if (Array.isArray(prev?.tags)) merged.tags = [...prev.tags];
+        if (prev?.thinking?.defaultLevel && (!efforts.length || efforts.includes(prev.thinking.defaultLevel))) {
+          merged.thinking.defaultLevel = prev.thinking.defaultLevel;
+        }
+        return merged;
       });
-      const idx = state.config.providers.findIndex((p) => p.id === 'chatgpt-sub');
       const prov = {
-        id: 'chatgpt-sub', name: 'ChatGPT Subscription', enabled: true, api: 'openai-responses',
+        id: 'chatgpt-sub', name: existing?.name || 'ChatGPT Subscription', enabled: true, api: 'openai-responses',
         baseUrl: res.baseUrl || (isCodex ? 'https://chatgpt.com/backend-api/codex' : 'https://api.openai.com/v1'),
         auth: 'chatgpt-oauth', accountId: '', source: 'chatgpt', models,
       };
       if (idx >= 0) {
-        const existing = state.config.providers[idx];
         prov.accountId = existing.accountId || '';
         const have = new Set(models.map((m) => m.id));
         for (const m of existing.models || []) if (!have.has(m.id)) models.push(m);
@@ -4291,7 +4926,7 @@ function init() {
       }
       markDirty(true);
       renderProviders();
-      renderRoutingForm();
+      rerenderRoutingFormPreservingDrafts();
       toast('Fetched ' + models.length + ' ChatGPT model(s) — pool mode. Click Save & Apply.');
     } catch (err) { toast('ChatGPT models failed: ' + err.message, 'err'); }
     finally { btn.disabled = false; btn.textContent = 'Fetch & add models'; }
@@ -4327,6 +4962,25 @@ function init() {
     try { await navigator.clipboard.writeText($('#agy-snippet').textContent); toast('Copied JSON.'); }
     catch { toast('Clipboard unavailable.', 'err'); }
   };
+  $('#rt-subagent-enabled').addEventListener('change', (e) => {
+    e.stopPropagation();
+    updateSubagentGridEnabled();
+    renderSubagentDiagnostics();
+    markDirty(true);
+  });
+  $('#rt-subagent-auto').onclick = autoAssignSubagentRoutes;
+  $('#rt-subagent-reset').onclick = resetSubagentRoutes;
+  $('#rt-subagent-grid').addEventListener('change', (e) => {
+    e.stopPropagation();
+    const select = e.target;
+    if (select.matches('select[id$="-effort"]')) {
+      Array.from(select.options || []).forEach((option) => {
+        if (option.dataset?.legacyUnsupported === '1' && option.value !== select.value) option.remove();
+      });
+    }
+    renderSubagentDiagnostics();
+    markDirty(true);
+  });
   ['#sub-routing', '#sub-integration', '#panel-advanced'].forEach((s) => {
     $(s).addEventListener('change', () => markDirty(true));
     $(s).addEventListener('input', () => markDirty(true));

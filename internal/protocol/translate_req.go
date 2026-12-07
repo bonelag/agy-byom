@@ -21,6 +21,9 @@ type TranslateOptions struct {
 	SkipCache      bool         // True for background utility calls so they don't create dead cache entries
 	PromptCacheKey string       // Optional cache key for OpenAI Responses / OpenAI endpoints
 	ReplayCache    *ReplayCache // Optional replay/signature cache; nil uses DefaultReplayCache
+	// ApproxInputTokens is the handler's estimate of the prompt size, used to
+	// keep maxOutputTokens within the model's context window.
+	ApproxInputTokens int
 }
 
 // GeminiToAnthropic converts a Gemini GenerateContentRequest into an Anthropic
@@ -37,17 +40,7 @@ func GeminiToAnthropic(req *GeminiRequest, opts TranslateOptions) (*AnthropicReq
 	}
 
 	// 1. Max tokens
-	maxOut := opts.Model.DefaultMaxOut
-	if maxOut <= 0 {
-		maxOut = 16384
-	}
-	if req.GenerationConfig != nil && req.GenerationConfig.MaxOutputTokens > 0 {
-		maxOut = req.GenerationConfig.MaxOutputTokens
-	}
-	if opts.Model.MaxTokens > 0 && maxOut > opts.Model.MaxTokens {
-		maxOut = opts.Model.MaxTokens
-	}
-	out.MaxTokens = maxOut
+	out.MaxTokens = resolveMaxOutputTokens(req, opts)
 
 	useCache := opts.PromptCache && !opts.SkipCache
 	replayCache := opts.ReplayCache
@@ -239,12 +232,8 @@ func GeminiToAnthropic(req *GeminiRequest, opts TranslateOptions) (*AnthropicReq
 					})
 				} else if isMimePrefix(mime, "video/") {
 					blocks = append(blocks, AnthropicContentBlock{
-						Type: "video",
-						Source: &AnthropicMediaSource{
-							Type:      "base64",
-							MediaType: mime,
-							Data:      p.InlineData.Data,
-						},
+						Type: "text",
+						Text: fmt.Sprintf("[Attached inline media (%s, %d base64 chars) — not supported by Anthropic Messages transport]", mime, len(p.InlineData.Data)),
 					})
 				} else {
 					blocks = append(blocks, AnthropicContentBlock{
@@ -341,8 +330,41 @@ func GeminiToAnthropic(req *GeminiRequest, opts TranslateOptions) (*AnthropicReq
 	return out, nil
 }
 
+// resolveMaxOutputTokens computes the outgoing output-token cap shared by
+// every request translator: the model default (fallback 16384), overridden
+// by an explicit client maxOutputTokens, clamped to the model's advertised
+// output limit, and finally capped to the context-window headroom left by
+// the estimated prompt so input + output never exceeds the window.
+func resolveMaxOutputTokens(req *GeminiRequest, opts TranslateOptions) int {
+	maxOut := opts.Model.DefaultMaxOut
+	if maxOut <= 0 {
+		maxOut = 16384
+	}
+	if req != nil && req.GenerationConfig != nil && req.GenerationConfig.MaxOutputTokens > 0 {
+		maxOut = req.GenerationConfig.MaxOutputTokens
+	}
+	// An oversized parent-requested cap (e.g. an orchestrator asking for
+	// 65536 from an executor with a smaller output limit) must clamp down.
+	if opts.Model.MaxTokens > 0 && maxOut > opts.Model.MaxTokens {
+		maxOut = opts.Model.MaxTokens
+	}
+	if opts.Model.ContextWindow > 0 && opts.ApproxInputTokens > 0 {
+		// Small safety buffer for tokenizer error, never collapsing the
+		// output budget below a usable floor.
+		margin := min(2048, max(256, opts.ApproxInputTokens/20))
+		headroom := opts.Model.ContextWindow - opts.ApproxInputTokens - margin
+		if floor := min(1024, maxOut); headroom < floor {
+			headroom = floor
+		}
+		if maxOut > headroom {
+			maxOut = headroom
+		}
+	}
+	return maxOut
+}
+
 func applyThinkingConfig(out *AnthropicRequest, req *GeminiRequest, opts TranslateOptions) {
-	if !opts.Model.Reasoning || opts.Model.Thinking.Mode == "off" {
+	if !opts.Model.Reasoning || strings.EqualFold(opts.Model.Thinking.Mode, "off") {
 		return
 	}
 
@@ -351,16 +373,8 @@ func applyThinkingConfig(out *AnthropicRequest, req *GeminiRequest, opts Transla
 		mode = "anthropic-adaptive"
 	}
 
-	requestedEffort := opts.EffortOverride
+	requestedEffort := strings.ToLower(strings.TrimSpace(opts.EffortOverride))
 	requestedBudget := 0
-
-	if strings.EqualFold(requestedEffort, "off") {
-		out.Thinking = &AnthropicThinking{Type: "disabled"}
-		if out.MaxTokens > 0 && out.MaxTokens < 512 {
-			out.MaxTokens = 512
-		}
-		return
-	}
 
 	if requestedEffort == "" && req.GenerationConfig != nil && req.GenerationConfig.ThinkingConfig != nil {
 		tc := req.GenerationConfig.ThinkingConfig
@@ -372,7 +386,14 @@ func applyThinkingConfig(out *AnthropicRequest, req *GeminiRequest, opts Transla
 		}
 	}
 	if requestedEffort == "" {
-		requestedEffort = opts.Model.Thinking.DefaultLevel
+		requestedEffort = strings.ToLower(strings.TrimSpace(opts.Model.Thinking.DefaultLevel))
+	}
+	if strings.EqualFold(requestedEffort, "off") {
+		out.Thinking = &AnthropicThinking{Type: "disabled"}
+		if out.MaxTokens > 0 && out.MaxTokens < 512 {
+			out.MaxTokens = 512
+		}
+		return
 	}
 	if requestedEffort == "" {
 		requestedEffort = "high"
@@ -390,7 +411,11 @@ func applyThinkingConfig(out *AnthropicRequest, req *GeminiRequest, opts Transla
 
 	switch mode {
 	case "anthropic-adaptive":
-		effort := clampEffort(requestedEffort, opts.Model.Thinking.Efforts)
+		efforts := opts.Model.Thinking.Efforts
+		if len(efforts) == 0 {
+			efforts = []string{"low", "medium", "high", "max"}
+		}
+		effort := clampEffort(requestedEffort, efforts)
 		out.Thinking = &AnthropicThinking{Type: "adaptive"}
 		if effort != "" {
 			out.OutputConfig = &AnthropicOutputConfig{Effort: effort}
@@ -400,6 +425,7 @@ func applyThinkingConfig(out *AnthropicRequest, req *GeminiRequest, opts Transla
 			out.Thinking = &AnthropicThinking{Type: "disabled"}
 			return
 		}
+		explicitBudget := requestedBudget > 0 || opts.Model.Thinking.BudgetTokens > 0
 		budget := requestedBudget
 		if budget <= 0 {
 			budget = opts.Model.Thinking.BudgetTokens
@@ -407,8 +433,16 @@ func applyThinkingConfig(out *AnthropicRequest, req *GeminiRequest, opts Transla
 		if budget <= 0 {
 			budget = effortToBudget(requestedEffort)
 		}
-		if out.MaxTokens > 0 && budget >= out.MaxTokens {
-			budget = min(max(1024, out.MaxTokens/2), out.MaxTokens-1)
+		if out.MaxTokens > 0 {
+			if explicitBudget {
+				if budget >= out.MaxTokens {
+					budget = min(max(1024, out.MaxTokens/2), out.MaxTokens-1)
+				}
+			} else {
+				maxBudget := max(out.MaxTokens/2, out.MaxTokens-4096)
+				capBudget := min(max(1024, maxBudget), out.MaxTokens-1)
+				budget = min(budget, capBudget)
+			}
 		}
 		out.Thinking = &AnthropicThinking{
 			Type:         "enabled",
@@ -435,6 +469,7 @@ func clampEffort(desired string, supported []string) string {
 		"high":    4,
 		"xhigh":   5,
 		"max":     6,
+		"ultra":   7,
 	}
 	wantRank, ok := rank[desired]
 	if !ok {
@@ -468,6 +503,8 @@ func effortToBudget(effort string) int {
 		return 16384
 	case "xhigh", "max":
 		return 32768
+	case "ultra":
+		return 49152
 	default:
 		return 8192
 	}

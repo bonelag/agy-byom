@@ -6,6 +6,139 @@ All notable changes to **agy-byom** are documented here. Format follows
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-07
+
+### Added
+- **Opt-in per-subagent mode routing & BYOM Studio controls** (PR #14 + follow-up hardening):
+  - Added `routing.subagentRoutingEnabled` and `routing.subagentRoutes` for 9 recognized subagent modes (`research`, `browser`, `self`, `swarm`, `image-generator`, `run-workflow`, `teamwork`, `boost`, `find-skills`), leaving native Google OAuth / CloudCode passthrough untouched.
+  - Added the **Subagent modes** card in BYOM Studio (`More → Routing`) with draft-safe editing, **Auto-assign suggestions**, **Reset overrides**, capability warnings, and live `BySubagent` stats + `Mode:` badges in Activity and MCP (`byom_routes`, `byom_stats`).
+  - Added `ui.html` mtime hot-reloading in the Studio sidecar bridge (`main.mjs`).
+- **Extended `max` / `ultra` thinking efforts & 979-slot catalog support** (PR #13 + follow-up hardening):
+  - Added `"max"` and `"ultra"` thinking effort levels across protocol translators and subagent routing (`config.IsSubagentEffortSupported` and Studio dropdown), with provider-aware clamping for ChatGPT Codex (`codexSupportedEfforts`), official OpenAI Responses (`officialOpenAIResponsesEfforts`), Anthropic adaptive, and Kiro context-headroom protection.
+  - Expanded ordinary BYOM catalog capacity from 32 to 979 placeholder slots (`MODEL_PLACEHOLDER_M334..M399` and `MODEL_PLACEHOLDER_M738..M1650`, filling `M334..M365` first) with shared catalog/role key planning, duplicate-ID disambiguation, and `router.ModelIndex` reuse across request handling.
+
+### Fixed
+- **Unified `UnlockOrchestrator` catalog pipeline:** Merged the legacy `UnlockOrchestrator` branch into the main catalog pipeline so unlocked tiers also receive expanded slots, `max`/`ultra` efforts, and collision-safe key planning while keeping `gemini-pro-orchestrator` injection and BYOM-first role ordering.
+- **Protocol & Kiro sibling parity:** Restored official `api.openai.com` Responses clamping on direct requests, clamped `"ultra"` safely on `anthropic-adaptive` with empty `Efforts`, aligned `"off"` handling across all four dialects, unified Kiro `"minimal"`/`"low"`/`Model.Reasoning: false` behavior through `GeminiToAnthropic` with a 1,024-token output headroom reserve and single-translation 403 retries, and prevented flat reasoning models with unrecognized `DefaultLevel` from disappearing from the picker.
+- **Subagent signal, cache & telemetry hardening:** Tightened `detectSubagentMode` against turn-1 user-text hijacking, main `"you are antigravity"` prompts, and generic `send_message` MCP tools; removed duplicate `ExtractRequestSignals` execution on ordinary OpenAI Responses requests; prevented parent `@effort` from leaking onto model-only subagent overrides; gated `:subagent:<mode>` prompt cache key partitioning on `SubagentRoutingActive()`; excluded `background-guard` hits from `BySubagent` aggregates; and unified 4-dialect wire-effort telemetry.
+
+## [1.4.4] - 2026-12-07
+
+### Fixed
+- **Outgoing tool-call normalization across all dialects.** Anthropic
+  Messages, OpenAI Chat Completions, OpenAI Responses (before replay-cache
+  storage), and Kiro responses now pass through a shared normalization step:
+  - Misplaced `ArtifactMetadata` on non-artifact workspace file writes/edits
+    (`write_file`, `edit_file`, and related file tools) is stripped so the
+    native client does not misclassify ordinary workspace writes as artifact
+    writes; genuine artifact writes keep their metadata untouched, and
+    ambiguous cases fail closed.
+  - JSON-stringified object tool arguments are auto-parsed via schema-aware
+    coercion (object-typed parameters, including unions, plus the untyped
+    `call_mcp_tool.Arguments` bridge). Explicit string parameters, arrays,
+    primitives, and malformed JSON are never touched.
+- **Shared `maxOutputTokens` clamping.** A single resolver now caps the
+  outgoing output limit at the target model's `MaxTokens` and the remaining
+  `ContextWindow` headroom across Anthropic, OpenAI Chat, and OpenAI
+  Responses. Oversized parent-requested output limits no longer overflow
+  smaller custom subagent/executor models, and Anthropic thinking budgets
+  stay valid against the clamped limit.
+
+### Changed
+- **Streamlined documentation.** `README.md` and `README.vi.md` gained a
+  scannable "Why agy-byom?" architecture/safety highlight table; bug-report
+  guidance moved into a dedicated `docs/BUG_REPORTING.md`, and a
+  privacy-first `LLM_GUIDE.md` was added for AI assistants.
+
+## [1.4.3] - 2026-12-07
+
+### Added
+- **Self-reported build origin metadata.** `agy-byom doctor` and
+  `doctor --json` now include a `build` block with `origin` (`release` vs
+  `source`), `os`, `arch`, `vcsRevision`, and `vcsModified`. GitHub Release
+  binaries are stamped with `BUILD_ORIGIN=release` at build time; locally
+  built binaries report `source` with the VCS revision and dirty-tree state,
+  so bug reports can distinguish published releases from self-built copies.
+
+### Changed
+- **Upgraded agent bug-reporting playbook** (`plugin/skills/agy-byom/SKILL.md`),
+  the GitHub bug report template, and the READMEs. The playbook now filters
+  out non-plugin issues (API quota/billing, bad API keys, upstream outages,
+  offline network), investigates release vs self-built install origin plus
+  redacted `git diff` reason analysis for local modifications, asks the user
+  for details and explicit approval before sending anything, files issues via
+  `gh issue create` when available, and otherwise packages a structured email
+  to `minhdevtry+bug@gmail.com` (naming the repo `agy-byom`) so non-developer
+  and no-git users can still report bugs.
+
+## [1.4.2] - 2026-12-07
+
+### Added
+- **macOS `get.sh` checksum fallback.** `sha256sum` is not present on stock
+  macOS, so the installer now falls back to `shasum -a 256`. Covered by
+  `tests/get_checksum_test.sh`, which runs on both the Ubuntu and macOS CI
+  runners (stock-macOS tools, GNU Linux, tampered payload, and "no hasher at
+  all" fail-closed cases).
+- **Verified macOS LaunchAgent uninstall.** `launchctl unload`/`bootout` is
+  only treated as "the agent is gone" for exit code `113` or the
+  "Could not find service" wording; a domain, permission, or SSH-session
+  error keeps the plist in place and returns an actionable message instead
+  of silently deleting a still-loaded agent.
+- **Atomic plist writes.** The LaunchAgent plist and the shell env-hook
+  files are written to a temp file and renamed into place, so a crash
+  mid-write can never leave a truncated plist behind.
+- **Read-only macOS diagnostics.** `doctor` now reports LaunchAgent state
+  (including "job is loaded but its plist file is missing") and the
+  Keychain trust-store gap without writing anything or prompting for
+  credentials.
+- **Fail-open GitHub release update notifications.** The gateway checks the
+  latest GitHub release in the background and surfaces it in the Studio
+  banner, the MCP `byom_status` payload, `agy-byom status`, and the new
+  standalone `agy-byom check-update` command. Every check is fail-open: a
+  network, rate-limit, or parse error never blocks or delays the gateway.
+  Set `AGY_BYOM_NO_UPDATE_CHECK=1` to disable it entirely.
+- **macOS troubleshooting guide** (`docs/TROUBLESHOOTING_MACOS.md`) and a
+  refreshed cross-platform guide.
+- **GitHub bug report template** and agent guidance for filing issues.
+
+### Changed
+- **`ReadTimeout` is now `0` on the gateway HTTP server.** A whole-request
+  deadline would cut off large proxied uploads; only the header read is
+  still bounded.
+- **Local guardrail `429` responses are now unambiguous.** The error message
+  is prefixed with `[agy-byom local guardrail]` and carries a `Retry-After`
+  header, so a locally throttled request is easy to tell apart from an
+  upstream Google/quota `429`.
+- **Streamlined READMEs** (English and Vietnamese) and refreshed
+  architecture docs.
+
+### Fixed
+- **CI now passes on Windows.** The repository had no `.gitattributes`, and
+  Git for Windows checks out with `core.autocrlf=true`, which turned the
+  stored LF line endings into CRLF and made `gofmt -l .` report every Go
+  file as unformatted. Adding `* text=auto eol=lf` normalizes the working
+  tree on all platforms (binary assets are auto-detected and left untouched).
+  The CI test matrix also no longer cancels the remaining operating systems
+  when one fails.
+
+## [1.4.1] - 2026-12-07
+
+### Added
+- **Antigravity IDE 2.9+ hub routed through the gateway** (PR #9). The new
+  unified hub settings are synced to the gateway and reported by
+  `sync-antigravity`.
+- **`POST /api/v1/reload`** lets the CLI tell a running daemon to reload its
+  config; `add-provider`, `detect-local --add` and `chatgpt models --add`
+  notify the gateway automatically (offline is a no-op).
+- **`make check` gate** (format, plugin-dist sync, vet, node/bash syntax)
+  enforced locally and in CI.
+
+### Changed
+- **Leaner MCP tools.** `byom_status`/`byom_stats`/`byom_routes` payloads
+  trimmed to what the model needs.
+- **BYOM Studio polish**: request timeouts, Kiro model-ID handling, and
+  model selections preserved across provider test/discovery refreshes.
+
 ### Security
 - **Browser request guard on every credential-spending route.** The
   wire-proxy routes (`/v1beta/`, `/v1/`, `/models`) and the CloudCode /
@@ -25,6 +158,62 @@ All notable changes to **agy-byom** are documented here. Format follows
   `POST`/`PUT`/`PATCH`/`DELETE` requests must send `application/json`.
 - DNS-rebinding pages (attacker hostname resolving to 127.0.0.1) are
   rejected on all guarded routes.
+
+### Fixed
+- **Forced token refresh after an upstream 401 was skipped** while the
+  provider's `earliest_refresh_at` was in the future, so the gateway retried
+  with the rejected token and benched a healthy ChatGPT account. A forced
+  refresh now ignores that gate; scheduled refreshes keep honouring it.
+- **A token refresh no longer reverts account edits.** Disabling or
+  reordering a ChatGPT account in BYOM Studio while its token was refreshing
+  was silently undone. The refresh now writes back only the fields it owns.
+- **CLI and gateway no longer lose ChatGPT account updates.** Both processes
+  rewrote `chatgpt-accounts.json` with only an in-process mutex, which could
+  drop a newly added account or a rotated refresh token and force a re-login.
+  Every read-modify-write now holds a cross-process file lock (moved to the
+  shared `internal/filelock` package), and each account's refresh-token
+  exchange holds a per-account lock, so a refresh token is spent once and one
+  slow account never blocks the others.
+- **Kiro token save failures are reported.** `saveKiro` dropped write errors,
+  so a refreshed Kiro token could go unsaved and the next start reused a
+  rotated refresh token. The token is still served, and the failure is now
+  logged and shown with the Kiro sign-in state.
+- **Open circuit breakers now apply to fallbacks.** A provider whose breaker
+  had tripped still received every fallback attempt, so a failing upstream
+  kept getting hammered. Fallback targets with an open breaker are now
+  skipped (the primary is still always tried), and the skip is noted in the
+  request's route reason.
+- **An empty or garbage OpenAI-Responses stream is an error, not a success.**
+  An empty body, keepalive-only, `[DONE]`-only or unparseable stream used to
+  finish as a clean `STOP` with no content, so the gateway recorded success,
+  the breaker never tripped and no fallback ran. It now fails like the
+  OpenAI-compatible path, and because the stream response is only committed
+  once the first chunk arrives, the request falls back to the next provider.
+- **Empty Anthropic SSE streams fail the same way.** A stream with zero
+  valid events is an error instead of a fake `STOP`, matching the
+  OpenAI-compatible paths.
+- **Anthropic `video/*` inline data no longer breaks Gemini upstreams.**
+  Video parts sent through the Anthropic-to-Gemini translation degrade to a
+  text note instead of an unsupported part.
+- **Model IDs containing a literal `@` are matched before effort parsing**,
+  an explicit effort suffix survives fallback to another provider, and
+  ChatGPT OAuth pool-cooldown `429`s no longer trip the account's circuit
+  breaker.
+- **Duplicate BYOM catalog IDs are disambiguated** as `provider/id` (with a
+  warning), provider/model refs win over bare-ID collisions, and exhausting
+  the 32-slot placeholder cap warns once instead of silently dropping models.
+- **CLI UX**: `status --json`, `test-tools --json` (JSON error object and
+  exit 1 on failure/offline), `chatgpt --help` and flags after positional
+  args, `agy --help` without a running gateway, `doctor` reports plugin
+  version and dangling routing refs and exits non-zero on failure, and
+  `serve` waits for the telemetry flush on shutdown. `install` refreshes an
+  already-installed plugin.
+- **Headless ChatGPT sign-in works** when no browser can be opened (the URL
+  is surfaced and sign-in continues), and Kiro sign-in gained usage support
+  for kiro-cli/IDE credentials plus callback hardening (loopback-only,
+  `ReadHeaderTimeout`, no-store, race-free cancel/expire).
+- **IPv6 loopback listen (`::1`) works** via `net.JoinHostPort`, and the
+  Fish shell env hook is fixed.
 
 ## [1.4.0] - 2026-12-04
 

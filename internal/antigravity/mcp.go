@@ -77,17 +77,17 @@ func RunMCPServer(gatewayBaseURL string) error {
 				"tools": []map[string]any{
 					{
 						"name":        "byom_status",
-						"description": "Get live status, active providers, model routing, and circuit breaker health of agy-byom.",
+						"description": "Get live status, active providers, circuit breaker health, configured models, and Antigravity sync state of agy-byom.",
 						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 					},
 					{
 						"name":        "byom_stats",
-						"description": "Get token usage, cache hit rate, average latency, and per-model breakdown from agy-byom.",
+						"description": "Get token usage, cache hit rate, average latency, per-model/account/subagent breakdown, and recent requests from agy-byom.",
 						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 					},
 					{
 						"name":        "byom_routes",
-						"description": "Inspect tier mapping (flash/pro), background guard, multimodal auto-routing, and fallback order.",
+						"description": "Inspect tier mapping (flash/pro), subagent mode routes, background guard, multimodal auto-routing, and fallback order.",
 						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 					},
 				},
@@ -150,11 +150,16 @@ func handleMCPTool(client *http.Client, baseURL, name string) (string, bool) {
 			"uptime":   parsed["uptimeSec"],
 			"models":   parsed["models"],
 		}
+		if agy := compactAntigravityStatus(parsed["antigravity"]); agy != nil {
+			compact["antigravity"] = agy
+		}
+		if upd := compactUpdateStatus(parsed["update"]); upd != nil {
+			compact["update"] = upd
+		}
 		b, _ := json.MarshalIndent(compact, "", "  ")
 		return string(b), false
 	case "byom_stats":
-		b, _ := json.MarshalIndent(parsed["summary"], "", "  ")
-		return string(b), false
+		return formatCompactStats(parsed["summary"]), false
 	case "byom_routes":
 		compact := map[string]any{
 			"routing":    parsed["routing"],
@@ -165,6 +170,139 @@ func handleMCPTool(client *http.Client, baseURL, name string) (string, bool) {
 	default:
 		return "unknown tool: " + name, true
 	}
+}
+
+const (
+	maxMCPRecentRequests = 15
+	maxMCPStatsBytes     = 10 * 1024
+)
+
+func compactAntigravityStatus(raw any) map[string]any {
+	agy, ok := raw.(map[string]any)
+	if !ok || agy == nil {
+		return nil
+	}
+	cliSynced, _ := agy["syncedKeys"].([]any)
+	cliPending, _ := agy["pendingKeys"].([]any)
+	cliSummary := map[string]any{
+		"inSync":      len(cliSynced) > 0 && len(cliPending) == 0,
+		"syncedCount": len(cliSynced),
+	}
+	if len(cliPending) > 0 {
+		cliSummary["pendingKeys"] = cliPending
+	}
+	out := map[string]any{
+		"inSync": agy["inSync"],
+		"cli":    cliSummary,
+	}
+	if dh, ok := agy["desktopHook"].(map[string]any); ok {
+		out["desktopHook"] = map[string]any{
+			"installed": dh["installed"],
+		}
+	}
+	if hub, ok := agy["hub"].(map[string]any); ok {
+		hubSynced, _ := hub["syncedKeys"].([]any)
+		hubPending, _ := hub["pendingKeys"].([]any)
+		hubSummary := map[string]any{
+			"inSync":      hub["inSync"],
+			"syncedCount": len(hubSynced),
+		}
+		if len(hubPending) > 0 {
+			hubSummary["pendingKeys"] = hubPending
+		}
+		out["hub"] = hubSummary
+	}
+	if ide, ok := agy["ide"].(map[string]any); ok {
+		ideSummary := map[string]any{
+			"installed": ide["installed"],
+			"inSync":    ide["inSync"],
+		}
+		if note, _ := ide["note"].(string); note != "" {
+			ideSummary["note"] = note
+		}
+		out["ide"] = ideSummary
+	}
+	return out
+}
+
+// compactUpdateStatus surfaces a pending agy-byom upgrade so the Antigravity
+// agent can proactively notify the user. It returns nil when no update is
+// available so the payload stays lean for up-to-date installations.
+func compactUpdateStatus(raw any) map[string]any {
+	upd, ok := raw.(map[string]any)
+	if !ok || upd == nil {
+		return nil
+	}
+	available, _ := upd["updateAvailable"].(bool)
+	if !available {
+		return nil
+	}
+	out := map[string]any{"updateAvailable": true}
+	for _, key := range []string{"currentVersion", "latestVersion", "releaseUrl"} {
+		if v, _ := upd[key].(string); v != "" {
+			out[key] = v
+		}
+	}
+	return out
+}
+
+func formatCompactStats(raw any) string {
+	summary, ok := raw.(map[string]any)
+	if !ok || summary == nil {
+		b, _ := json.MarshalIndent(raw, "", "  ")
+		return string(b)
+	}
+	out := make(map[string]any, len(summary))
+	for k, v := range summary {
+		out[k] = v
+	}
+	if recent, ok := summary["recentRequests"].([]any); ok && len(recent) > maxMCPRecentRequests {
+		out["recentRequests"] = recent[:maxMCPRecentRequests]
+		out["recentRequestsTotal"] = len(recent)
+	}
+	b, _ := json.MarshalIndent(out, "", "  ")
+	if len(b) <= maxMCPStatsBytes {
+		return string(b)
+	}
+
+	// Shed time-series chart buckets first so aggregate metrics & recent requests stay intact.
+	delete(out, "hourly")
+	delete(out, "daily")
+	b, _ = json.MarshalIndent(out, "", "  ")
+	if len(b) <= maxMCPStatsBytes {
+		return string(b)
+	}
+
+	// Next slim recentRequests entries and cap to 5 if still over budget.
+	if recent, ok := out["recentRequests"].([]any); ok && len(recent) > 0 {
+		limit := min(5, len(recent))
+		slim := make([]map[string]any, 0, limit)
+		for _, item := range recent[:limit] {
+			ev, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			entry := map[string]any{
+				"timestamp":  ev["timestamp"],
+				"modelRef":   ev["modelRef"],
+				"statusCode": ev["statusCode"],
+				"latencyMs":  ev["latencyMs"],
+			}
+			if errStr, _ := ev["error"].(string); errStr != "" {
+				entry["error"] = errStr
+			}
+			slim = append(slim, entry)
+		}
+		out["recentRequests"] = slim
+		b, _ = json.MarshalIndent(out, "", "  ")
+		if len(b) <= maxMCPStatsBytes {
+			return string(b)
+		}
+		delete(out, "recentRequests")
+		out["recentRequestsOmitted"] = true
+		b, _ = json.MarshalIndent(out, "", "  ")
+	}
+	return string(b)
 }
 
 // RunSessionStartHook is a compatibility no-op kept for older installed

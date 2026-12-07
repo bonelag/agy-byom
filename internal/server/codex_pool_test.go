@@ -121,7 +121,7 @@ func TestResponsesPool429Failover(t *testing.T) {
 
 	srv := newCodexPoolTestServer(t, issuer, backend.URL, auth.PoolConfig{})
 	rec := httptest.NewRecorder()
-	status, _, _, accountID, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), poolGeminiRequest(t), codexPoolTarget(srv), false, false)
+	status, _, _, accountID, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), poolGeminiRequest(t), codexPoolTarget(srv), false, false)
 	if err != nil || status != http.StatusOK {
 		t.Fatalf("expected failover success, got status=%d err=%v body=%s", status, err, rec.Body.String())
 	}
@@ -140,7 +140,7 @@ func TestResponsesPool429Failover(t *testing.T) {
 
 	// p1 is cooling: the next request goes straight to p2 (no p1 call).
 	rec2 := httptest.NewRecorder()
-	status, _, _, accountID, err = srv.executeResponsesTarget(context.Background(), rec2, srv.store.Get(), poolGeminiRequest(t), codexPoolTarget(srv), false, false)
+	status, _, _, accountID, _, err = srv.executeResponsesTarget(context.Background(), rec2, srv.store.Get(), poolGeminiRequest(t), codexPoolTarget(srv), false, false)
 	if err != nil || status != http.StatusOK || accountID != "chatgpt-codex-p2" {
 		t.Fatalf("second request: status=%d account=%s err=%v", status, accountID, err)
 	}
@@ -183,7 +183,7 @@ func TestResponsesPool401Failover(t *testing.T) {
 
 	srv := newCodexPoolTestServer(t, issuer, backend.URL, auth.PoolConfig{})
 	rec := httptest.NewRecorder()
-	status, _, _, accountID, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), poolGeminiRequest(t), codexPoolTarget(srv), false, false)
+	status, _, _, accountID, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), poolGeminiRequest(t), codexPoolTarget(srv), false, false)
 	if err != nil || status != http.StatusOK || accountID != "chatgpt-codex-p2" {
 		t.Fatalf("expected 401 failover to p2, got status=%d account=%s err=%v", status, accountID, err)
 	}
@@ -207,7 +207,7 @@ func TestResponsesPoolRoundRobinSpread(t *testing.T) {
 	seen := map[string]int{}
 	for i := 0; i < 4; i++ {
 		rec := httptest.NewRecorder()
-		status, _, _, accountID, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), poolGeminiRequest(t), codexPoolTarget(srv), false, false)
+		status, _, _, accountID, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), poolGeminiRequest(t), codexPoolTarget(srv), false, false)
 		if err != nil || status != http.StatusOK {
 			t.Fatalf("request #%d: status=%d err=%v", i, status, err)
 		}
@@ -234,7 +234,7 @@ func TestResponsesPoolAllLimited429(t *testing.T) {
 
 	srv := newCodexPoolTestServer(t, issuer, backend.URL, auth.PoolConfig{})
 	rec := httptest.NewRecorder()
-	status, _, _, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), poolGeminiRequest(t), codexPoolTarget(srv), false, false)
+	status, _, _, _, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), poolGeminiRequest(t), codexPoolTarget(srv), false, false)
 	if status != http.StatusTooManyRequests || err == nil {
 		t.Fatalf("expected 429 pool exhausted, got status=%d err=%v", status, err)
 	}
@@ -244,7 +244,7 @@ func TestResponsesPoolAllLimited429(t *testing.T) {
 
 	// A follow-up request short-circuits to 429 without any upstream call.
 	rec2 := httptest.NewRecorder()
-	status2, _, _, _, err2 := srv.executeResponsesTarget(context.Background(), rec2, srv.store.Get(), poolGeminiRequest(t), codexPoolTarget(srv), false, false)
+	status2, _, _, _, _, err2 := srv.executeResponsesTarget(context.Background(), rec2, srv.store.Get(), poolGeminiRequest(t), codexPoolTarget(srv), false, false)
 	if status2 != http.StatusTooManyRequests || err2 == nil {
 		t.Fatalf("expected cached 429, got status=%d err=%v", status2, err2)
 	}
@@ -267,7 +267,7 @@ func TestResponsesPool400NoFailoverNoCooldown(t *testing.T) {
 	srv := newCodexPoolTestServer(t, issuer, backend.URL, auth.PoolConfig{})
 	for i := 0; i < 2; i++ {
 		rec := httptest.NewRecorder()
-		status, _, _, accountID, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), poolGeminiRequest(t), codexPoolTarget(srv), false, false)
+		status, _, _, accountID, _, err := srv.executeResponsesTarget(context.Background(), rec, srv.store.Get(), poolGeminiRequest(t), codexPoolTarget(srv), false, false)
 		if status != http.StatusBadRequest || err == nil {
 			t.Fatalf("request #%d: expected 400, got status=%d err=%v", i, status, err)
 		}

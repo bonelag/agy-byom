@@ -24,6 +24,10 @@ var allowedAuthTypes = map[string]bool{
 
 // ValidateConfig checks all structural and security invariants before persisting.
 func ValidateConfig(cfg *Config) error {
+	return validateConfig(cfg, true)
+}
+
+func validateConfig(cfg *Config, strictSubagentEfforts bool) error {
 	if cfg == nil {
 		return errors.New("config is nil")
 	}
@@ -72,7 +76,10 @@ func ValidateConfig(cfg *Config) error {
 		if p.API == "kiro" {
 			// Kiro authenticates with the sign-in kiro-cli/IDE already holds,
 			// or with an optional ksk_ API key; there is no user-entered URL.
-			if p.AuthType == "" || p.AuthType == "apiKey" {
+			// "bearer" is what a provider switched over from an OpenAI-style
+			// API keeps, and it would demand an apiKey Kiro never reads.
+			switch p.AuthType {
+			case "", "apiKey", "bearer":
 				p.AuthType = "none"
 			}
 			if strings.TrimSpace(p.BaseURL) == "" {
@@ -98,8 +105,14 @@ func ValidateConfig(cfg *Config) error {
 			if m.ID == "" {
 				return fmt.Errorf("provider %q model[%d]: id is required", p.ID, j)
 			}
+			m.Alias = strings.TrimSpace(m.Alias)
 			if m.Alias == "" {
-				m.Alias = strings.ToLower(m.ID)
+				// Derived aliases must stay a single path segment: an ID like
+				// "anthropic/claude-sonnet" would otherwise be read as
+				// provider/model by the router and by Antigravity's picker.
+				m.Alias = SanitizeModelAlias(m.ID)
+			} else if strings.Contains(m.Alias, "/") {
+				return fmt.Errorf("provider %q model %q: alias %q must not contain '/' (it would be read as provider/model)", p.ID, m.ID, m.Alias)
 			}
 			if seenAliases[m.Alias] {
 				return fmt.Errorf("duplicate model alias %q", m.Alias)
@@ -123,6 +136,43 @@ func ValidateConfig(cfg *Config) error {
 		}
 	}
 
+	knownSubagentModes := map[string]bool{
+		"research": true, "browser": true, "self": true, "swarm": true,
+		"image-generator": true, "run-workflow": true, "teamwork": true,
+		"boost": true, "find-skills": true,
+	}
+	normalizedSubagentRoutes := make(map[string]SubagentRouteConfig, len(cfg.Routing.SubagentRoutes))
+	seenSubagentModes := make(map[string]bool, len(cfg.Routing.SubagentRoutes))
+	for mode, route := range cfg.Routing.SubagentRoutes {
+		if strings.TrimSpace(mode) == "" {
+			return errors.New("routing.subagentRoutes mode is required")
+		}
+		canonical := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(mode)), "_", "-")
+		if canonical == "custom" {
+			canonical = "self"
+		}
+		key := mode
+		if knownSubagentModes[canonical] {
+			key = canonical
+		}
+		if seenSubagentModes[key] {
+			return fmt.Errorf("duplicate routing.subagentRoutes mode %q", key)
+		}
+		seenSubagentModes[key] = true
+		if knownSubagentModes[canonical] {
+			route.Model = strings.TrimSpace(route.Model)
+			route.Effort = strings.ToLower(strings.TrimSpace(route.Effort))
+			if strictSubagentEfforts && !IsSubagentEffortSupported(route.Effort) {
+				return fmt.Errorf("routing.subagentRoutes[%q].effort has unsupported value %q", key, route.Effort)
+			}
+			if route.Model == "" && route.Effort == "" {
+				continue
+			}
+		}
+		normalizedSubagentRoutes[key] = route
+	}
+	cfg.Routing.SubagentRoutes = normalizedSubagentRoutes
+
 	if cfg.Guardrails.MaxRequestsPerMinute < 0 {
 		return errors.New("guardrails.maxRequestsPerMinute cannot be negative")
 	}
@@ -140,6 +190,22 @@ func ValidateConfig(cfg *Config) error {
 	}
 
 	return nil
+}
+
+// SanitizeModelAlias turns an upstream model ID into the short, single-segment
+// alias Antigravity's picker and the router accept: lowercase, with the
+// characters that would be read as a path or a query replaced by "-".
+func SanitizeModelAlias(id string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			return r + ('a' - 'A')
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '.', r == '_', r == ':', r == '-':
+			return r
+		default:
+			return '-'
+		}
+	}, strings.TrimSpace(id))
 }
 
 // ValidateListenHost restricts binding strictly to loopback addresses for security.

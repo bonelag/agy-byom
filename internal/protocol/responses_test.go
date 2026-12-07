@@ -227,3 +227,221 @@ func TestResponsesReplayCacheEligibility(t *testing.T) {
 		})
 	}
 }
+
+// Regression: an empty/keepalive-only/[DONE]-only/garbage-only Responses SSE
+// stream must fail instead of emitting a successful empty STOP chunk.
+func TestStreamResponsesToGeminiNoValidEventsFails(t *testing.T) {
+	cases := []struct {
+		name string
+		sse  string
+	}{
+		{name: "empty body", sse: ""},
+		{name: "keepalive and comments only", sse: ": keepalive\n\n: ping\n\n"},
+		{name: "done only", sse: "data: [DONE]\n\n"},
+		{name: "garbage only", sse: "data: {\"type\":\"response.created\"\ndata: not json at all\ndata: [DONE]\n"},
+		{name: "unknown event types only", sse: "data: {}\ndata: {\"type\":\"response.in_progress\"}\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var chunks int
+			_, err := StreamResponsesToGemini(strings.NewReader(tc.sse), "openai/gpt-5.4", false, func(c *GeminiResponse) error {
+				chunks++
+				return nil
+			})
+			if err == nil {
+				t.Fatalf("expected error for stream without any valid event, got nil (chunks=%d)", chunks)
+			}
+			if chunks != 0 {
+				t.Fatalf("expected no chunks emitted, got %d", chunks)
+			}
+		})
+	}
+}
+
+func TestStreamResponsesToGeminiGarbageErrorIncludesTruncatedPayload(t *testing.T) {
+	garbage := strings.Repeat("x", 500)
+	_, err := StreamResponsesToGemini(strings.NewReader("data: "+garbage+"\n"), "openai/gpt-5.4", false, func(c *GeminiResponse) error {
+		t.Fatal("no chunk may be emitted")
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "last malformed payload") {
+		t.Fatalf("expected malformed-payload error, got %v", err)
+	}
+	if strings.Contains(err.Error(), strings.Repeat("x", 201)) {
+		t.Fatalf("malformed payload must be truncated to 200 chars: %v", err)
+	}
+}
+
+// Deltas without response.completed keep the existing behaviour: partial
+// content is emitted and the stream finishes with STOP.
+func TestStreamResponsesToGeminiDeltasWithoutCompletedStillStops(t *testing.T) {
+	sse := strings.Join([]string{
+		`data: {"type":"response.created","response":{"id":"resp_1"}}`,
+		`data: {"type":"response.output_text.delta","delta":"Hel"}`,
+		`data: {"type":"response.output_text.delta","delta":"lo"}`,
+		`data: [DONE]`,
+	}, "\n")
+	var chunks []*GeminiResponse
+	_, err := StreamResponsesToGemini(strings.NewReader(sse), "openai/gpt-5.4", false, func(c *GeminiResponse) error {
+		chunks = append(chunks, c)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("partial stream must still succeed: %v", err)
+	}
+	if len(chunks) != 3 {
+		t.Fatalf("expected 2 deltas + final stop, got %d chunks", len(chunks))
+	}
+	last := chunks[len(chunks)-1]
+	if last.Candidates[0].FinishReason != "STOP" {
+		t.Fatalf("expected STOP finish, got %q", last.Candidates[0].FinishReason)
+	}
+	if chunks[0].Candidates[0].Content.Parts[0].Text != "Hel" {
+		t.Fatalf("unexpected first delta: %+v", chunks[0])
+	}
+}
+
+// A malformed line among valid events is skipped; the stream still succeeds.
+func TestStreamResponsesToGeminiSkipsMalformedLineButKeepsValidEvents(t *testing.T) {
+	sse := strings.Join([]string{
+		`data: {"type":"response.created","response":{"id":"resp_1"}}`,
+		`data: {"type":"response.output_text.delta","delta":`,
+		`data: {"type":"response.output_text.delta","delta":"ok"}`,
+		`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1}}}`,
+		`data: [DONE]`,
+	}, "\n")
+	var text string
+	_, err := StreamResponsesToGemini(strings.NewReader(sse), "openai/gpt-5.4", false, func(c *GeminiResponse) error {
+		for _, cand := range c.Candidates {
+			if cand.Content != nil {
+				for _, p := range cand.Content.Parts {
+					text += p.Text
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("valid events must survive a malformed line: %v", err)
+	}
+	if text != "ok" {
+		t.Fatalf("expected delta text %q, got %q", "ok", text)
+	}
+}
+
+// ---- outgoing tool-call normalization --------------------------------------
+
+// Tool arguments must be normalized BEFORE the replay cache stores them, so
+// replayed history keys match the normalized arguments delivered to the client.
+func TestResponsesReplayCacheStoresNormalizedArgs(t *testing.T) {
+	ctx := NewToolResponseContext(&GeminiRequest{
+		Tools: []GeminiTool{{FunctionDeclarations: []GeminiFunctionDeclaration{{
+			Name:       "call_mcp_tool",
+			Parameters: objSchema(map[string]any{"Arguments": map[string]any{}}),
+		}}}},
+	})
+	cache := NewReplayCache(16, 1<<20, time.Hour)
+	resp := &ResponsesObject{
+		ID:     "resp_norm",
+		Status: "completed",
+		Output: []json.RawMessage{
+			json.RawMessage(`{"type":"reasoning","encrypted_content":"enc"}`),
+			json.RawMessage(`{"type":"function_call","call_id":"call_norm1","name":"call_mcp_tool","arguments":"{\"Arguments\":\"{\\\"n\\\":2}\"}"}`),
+		},
+	}
+	parts, _, err := extractResponsesCompletedParts(resp, true, false, cache, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) != 1 || parts[0].FunctionCall == nil {
+		t.Fatalf("expected one function call part: %#v", parts)
+	}
+	args := parts[0].FunctionCall.Args
+	m, ok := args["Arguments"].(map[string]any)
+	if !ok || m["n"] != float64(2) {
+		t.Fatalf("Arguments not normalized before delivery: %#v", args)
+	}
+	// The cache must hit with the delivered (normalized) args …
+	if _, ok := cache.lookupResponses("call_norm1", "call_mcp_tool", args); !ok {
+		t.Fatal("replay cache miss with normalized args")
+	}
+	// … and by call ID regardless of arg shape.
+	if _, ok := cache.lookupResponses("call_norm1", "call_mcp_tool", map[string]any{"Arguments": `{"n":2}`}); !ok {
+		t.Fatal("replay cache miss by call ID")
+	}
+}
+
+func TestResponsesUnaryAndStreamNormalizeArtifactMetadata(t *testing.T) {
+	callItem := json.RawMessage(`{"type":"function_call","call_id":"call_ws","name":"write_file","arguments":"{\"Path\":\"/repo/a.go\",\"Content\":\"x\",\"ArtifactMetadata\":{\"Summary\":\"s\"}}"}`)
+	resp := &ResponsesObject{ID: "resp_ws", Status: "completed", Output: []json.RawMessage{callItem}}
+
+	g, _, err := ResponsesUnaryToGemini(resp, "test/model", false, writeFileToolCtx())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := g.Candidates[0].Content.Parts[0].FunctionCall
+	if _, has := fc.Args["ArtifactMetadata"]; has {
+		t.Fatalf("unary workspace write kept ArtifactMetadata: %#v", fc.Args)
+	}
+	if fc.ID != "call_ws" || fc.Args["Content"] != "x" {
+		t.Fatalf("unary args mangled: %#v", fc.Args)
+	}
+
+	sse := "data: " + `{"type":"response.completed","response":{"id":"resp_ws","status":"completed","output":[` + string(callItem) + `]}}` + "\n\ndata: [DONE]\n"
+	var calls []*GeminiFunctionCall
+	_, err = StreamResponsesToGemini(strings.NewReader(sse), "test/model", false, func(c *GeminiResponse) error {
+		for _, cand := range c.Candidates {
+			if cand.Content == nil {
+				continue
+			}
+			for _, p := range cand.Content.Parts {
+				if p.FunctionCall != nil {
+					calls = append(calls, p.FunctionCall)
+				}
+			}
+		}
+		return nil
+	}, writeFileToolCtx())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 streamed tool call, got %d", len(calls))
+	}
+	if _, has := calls[0].Args["ArtifactMetadata"]; has {
+		t.Fatalf("streamed workspace write kept ArtifactMetadata: %#v", calls[0].Args)
+	}
+}
+
+func TestResponsesOfficialOpenAIDirectVsCustomProxyEfforts(t *testing.T) {
+	req := &GeminiRequest{Contents: []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "hi"}}}}}
+	model := config.ModelConfig{
+		ID:        "gpt-5.4",
+		Reasoning: true,
+		Thinking:  config.ThinkingConfig{Efforts: []string{"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}},
+	}
+
+	for _, effort := range []string{"max", "ultra"} {
+		officialOut, err := GeminiToResponses(req, ResponsesOptions{
+			TranslateOptions: TranslateOptions{Model: model, EffortOverride: effort},
+			OfficialOpenAI:   true,
+		})
+		if err != nil {
+			t.Fatalf("official %s: %v", effort, err)
+		}
+		if officialOut.Reasoning == nil || officialOut.Reasoning.Effort != "xhigh" {
+			t.Fatalf("official %s got %+v, want xhigh", effort, officialOut.Reasoning)
+		}
+
+		customOut, err := GeminiToResponses(req, ResponsesOptions{
+			TranslateOptions: TranslateOptions{Model: model, EffortOverride: effort},
+			OfficialOpenAI:   false,
+		})
+		if err != nil {
+			t.Fatalf("custom %s: %v", effort, err)
+		}
+		if customOut.Reasoning == nil || customOut.Reasoning.Effort != effort {
+			t.Fatalf("custom %s got %+v, want %s", effort, customOut.Reasoning, effort)
+		}
+	}
+}

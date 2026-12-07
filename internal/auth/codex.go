@@ -390,6 +390,11 @@ func (m *SIWCManager) ImportCodexAuthFile(path string) (AccountSummary, error) {
 		UpdatedAt:        m.now().UTC(),
 	}
 
+	release, err := m.lockStore(context.Background())
+	if err != nil {
+		return AccountSummary{}, err
+	}
+	defer release()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	accounts, err := m.readLocked()

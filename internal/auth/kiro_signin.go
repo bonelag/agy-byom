@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -190,6 +191,11 @@ type KiroSignIn struct {
 	ln    net.Listener
 	srv   *http.Server
 	timer *time.Timer
+	// lookupWG counts in-flight callbacks (identity lookups). Cancel() and
+	// expire() drain them before returning so the caller may safely change
+	// sign-in state (or test globals) afterwards. The drain never holds mu:
+	// handleCallback needs mu to finish.
+	lookupWG sync.WaitGroup
 }
 
 type kiroSignInFlow struct {
@@ -231,8 +237,9 @@ func (m *KiroSignIn) Start() (KiroSignInStatus, error) {
 	m.flow = kiroSignInFlow{port: port, portalState: state, portalVerifier: verifier}
 	m.st = KiroSignInStatus{State: "waiting", URL: kiroPortalURL + "/signin?" + q.Encode(), SignedIn: KiroSignedIn()}
 	m.ln = ln
-	m.srv = &http.Server{Handler: http.HandlerFunc(m.handleCallback)}
-	go func() { _ = m.srv.Serve(ln) }()
+	m.srv = &http.Server{Handler: http.HandlerFunc(m.handleCallback), ReadHeaderTimeout: 10 * time.Second}
+	srv := m.srv
+	go func() { _ = srv.Serve(ln) }()
 	m.timer = time.AfterFunc(kiroSignInTimeout, m.expire)
 	return m.st, nil
 }
@@ -257,6 +264,7 @@ func (m *KiroSignIn) Cancel() KiroSignInStatus {
 	if m.st.State == "waiting" || m.st.State == "finishing" {
 		m.st = KiroSignInStatus{State: "canceled", SignedIn: KiroSignedIn()}
 		m.stopLocked()
+		m.drainCallbacksLocked()
 	}
 	return m.statusLocked()
 }
@@ -267,7 +275,25 @@ func (m *KiroSignIn) expire() {
 	if m.st.State == "waiting" || m.st.State == "finishing" {
 		m.st = KiroSignInStatus{State: "failed", Error: "the Kiro sign-in timed out; start it again", SignedIn: KiroSignedIn()}
 		m.stopLocked()
+		m.drainCallbacksLocked()
 	}
+}
+
+// drainCallbacksLocked waits (without mu, bounded) for callbacks still in
+// flight, so a caller that changes sign-in state after Cancel()/expire()
+// cannot race a late identity lookup reading that state.
+func (m *KiroSignIn) drainCallbacksLocked() {
+	m.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		m.lookupWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second): // identity lookups time out at 12s
+	}
+	m.mu.Lock()
 }
 
 func (m *KiroSignIn) stopLocked() {
@@ -343,6 +369,21 @@ func kiroListen() (net.Listener, error) {
 
 // handleCallback is the browser back from Kiro's page, or from AWS's.
 func (m *KiroSignIn) handleCallback(w http.ResponseWriter, r *http.Request) {
+	// The answer carries an authorization code: never let a proxy or the
+	// browser's back/forward cache keep it.
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	m.lookupWG.Add(1)
+	defer m.lookupWG.Done()
+	m.mu.Lock()
+	port := m.flow.port
+	m.mu.Unlock()
+	// Only this machine's browser may deliver a callback: a page on any other
+	// origin could otherwise POST here (DNS rebinding / cross-site form).
+	if r.Method != http.MethodGet || !kiroCallbackHostOK(r.Host, port) {
+		http.NotFound(w, r)
+		return
+	}
 	switch r.URL.Path {
 	case "/oauth/callback", "/signin/callback":
 	default:
@@ -487,6 +528,13 @@ func (m *KiroSignIn) handleCallback(w http.ResponseWriter, r *http.Request) {
 	clearKiroAuthCache()
 	user, plan, warning := kiroSignInIdentity(ctx)
 	m.mu.Lock()
+	if m.st.State != "finishing" {
+		// Cancel() or expire() ended the flow while Kiro was being asked who
+		// signed in. That verdict stands; "done" must not overwrite it.
+		m.mu.Unlock()
+		kiroSignInPage(w, false, "This sign-in is over", "Start it again from BYOM Studio.")
+		return
+	}
 	m.st = KiroSignInStatus{State: "done", User: user, Plan: plan, Warning: warning, SignedIn: true}
 	m.stopLaterLocked()
 	m.mu.Unlock()
@@ -510,7 +558,7 @@ func kiroSignInIdentity(ctx context.Context) (user, plan, warning string) {
 	if err != nil {
 		return "", "", err.Error()
 	}
-	return id.Email, id.Plan, ""
+	return id.Email, id.Plan, a.SaveError
 }
 
 func saveKiroSignIn(saved kiroSaved) error {
@@ -524,6 +572,29 @@ func saveKiroSignIn(saved kiroSaved) error {
 
 func kiroAWSRedirect(port int) string {
 	return fmt.Sprintf("http://127.0.0.1:%d/oauth/callback", port)
+}
+
+// kiroCallbackHostOK accepts only the loopback host this sign-in listens on.
+// Kiro's page sends the browser to http://localhost:<port>, AWS's to
+// http://127.0.0.1:<port>, so both names are valid for the flow's own port.
+func kiroCallbackHostOK(host string, port int) bool {
+	if port <= 0 {
+		return false
+	}
+	h, p, err := net.SplitHostPort(host)
+	if err != nil {
+		// A browser may omit the port for :80; the flow never listens there.
+		h = host
+		p = ""
+	}
+	if p != strconv.Itoa(port) {
+		return false
+	}
+	switch strings.ToLower(strings.Trim(h, "[]")) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
 }
 
 func kiroExpiry(in int) string {

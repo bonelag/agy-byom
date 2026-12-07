@@ -315,3 +315,34 @@ func TestApplySyncCleansUpWhenNoEnabledModels(t *testing.T) {
 		t.Fatalf("expected desktop hook uninstalled when no BYOM models or orchestrator overrides are active")
 	}
 }
+
+func TestEndpointBaseIPv6(t *testing.T) {
+	cases := []struct {
+		host string
+		port int
+		want string
+	}{
+		{"", 0, "http://127.0.0.1:24180"},
+		{"127.0.0.1", 24180, "http://127.0.0.1:24180"},
+		{"localhost", 8080, "http://localhost:8080"},
+		{"::1", 24180, "http://[::1]:24180"},
+		{"[::1]", 24181, "http://[::1]:24181"},
+	}
+	for _, tc := range cases {
+		cfg := config.DefaultConfig()
+		cfg.Server.Host = tc.host
+		cfg.Server.Port = tc.port
+		if got := EndpointBase(cfg); got != tc.want {
+			t.Errorf("EndpointBase(%q, %d) = %q, want %q", tc.host, tc.port, got, tc.want)
+		}
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Server.Host = "::1"
+	cfg.Server.Port = 24180
+	addModel(&cfg, "ipv6")
+	models := BuildCustomModelsList(cfg)
+	if len(models) != 1 || models[0].ModelName != "gemini-api://http://[::1]:24180/models/ipv6-model" {
+		t.Fatalf("BuildCustomModelsList IPv6 = %+v", models)
+	}
+}

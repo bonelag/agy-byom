@@ -10,7 +10,7 @@ if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
-Write-Host "==> Building agy-byom.exe..."
+Write-Host "==> Syncing embedded plugin & building agy-byom.exe..."
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 $Tmp = Join-Path $BinDir "agy-byom.exe.tmp"
 Push-Location $RepoDir

@@ -1,0 +1,11 @@
+# Normalize line endings in the working tree so that the format gate
+# (gofmt) and the shell scripts behave identically on every OS.
+#
+# Git for Windows checks out with core.autocrlf=true by default, which turns
+# the LF line endings stored in the repository into CRLF. gofmt treats a
+# CRLF file as unformatted, so `gofmt -l .` reported every Go file on the
+# windows-latest runner even though the sources were correctly formatted.
+#
+# `text=auto` lets Git auto-detect binary files (images, archives) and leave
+# them untouched; `eol=lf` forces LF for everything else.
+* text=auto eol=lf

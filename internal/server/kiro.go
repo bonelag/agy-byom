@@ -22,6 +22,10 @@ import (
 	"agy-byom/internal/router"
 )
 
+var kiroAuthFor = auth.KiroAuthFor
+
+const kiroMinOutputReserve = 1024
+
 func kiroRuntimeURL(region string) string {
 	if region == "" {
 		region = "us-east-1"
@@ -80,9 +84,58 @@ func kiroFailure(status int, body []byte) (int, string) {
 	return status, msg
 }
 
-// kiroRequestFor builds the Kiro body for a translated Anthropic request.
-func kiroRequestFor(target router.ResolvedTarget, aReq *protocol.AnthropicRequest, profile string) (body []byte, thinking bool, names map[string]string, err error) {
-	effort := target.EffortOverride
+func formatKiroEffort(thinking bool, effort string) string {
+	if !thinking {
+		return ""
+	}
+	return fmt.Sprintf("%s (%d tokens)", effort, protocol.KiroThinkingBudget(effort))
+}
+
+// kiroContextHeadroom returns the output tokens left after the prompt and a
+// small safety margin. Unknown context limits stay unconstrained.
+func kiroContextHeadroom(model config.ModelConfig, approxInputTokens int) (int, bool) {
+	if model.ContextWindow <= 0 || approxInputTokens <= 0 {
+		return 0, false
+	}
+	margin := min(2048, max(256, approxInputTokens/20))
+	return model.ContextWindow - approxInputTokens - margin, true
+}
+
+func clampKiroEffortToBudgetLimit(effort string, thinking bool, limit int) (string, bool) {
+	if !thinking || strings.EqualFold(effort, "off") {
+		return effort, thinking
+	}
+	usable := limit - kiroMinOutputReserve
+	if protocol.KiroThinkingBudget(effort) <= usable {
+		return effort, true
+	}
+	for _, candidate := range []string{"max", "xhigh", "high", "medium", "low"} {
+		if protocol.KiroThinkingBudget(candidate) <= usable {
+			return candidate, true
+		}
+	}
+	return effort, false // No supported Kiro tier leaves visible output headroom.
+}
+
+type preparedKiroRequest struct {
+	aReq     *protocol.AnthropicRequest
+	modelID  string
+	thinking bool
+	names    map[string]string
+	effort   string
+}
+
+func (p preparedKiroRequest) buildBody(profile string) ([]byte, error) {
+	return protocol.BuildKiroRequest(p.aReq, p.modelID, profile, p.thinking, p.effort)
+}
+
+func resolveKiroThinkingAndEffort(target router.ResolvedTarget, aReq *protocol.AnthropicRequest, budgetLimit int, hasBudgetLimit bool) (thinking bool, names map[string]string, effort string) {
+	effort = strings.ToLower(strings.TrimSpace(target.EffortOverride))
+	if !strings.EqualFold(effort, "off") && !strings.EqualFold(effort, "minimal") &&
+		len(target.Model.Thinking.Efforts) > 0 && !strings.EqualFold(target.Model.Thinking.Mode, "enabled") &&
+		aReq.OutputConfig != nil && strings.TrimSpace(aReq.OutputConfig.Effort) != "" {
+		effort = strings.ToLower(strings.TrimSpace(aReq.OutputConfig.Effort))
+	}
 	if effort == "" && aReq.OutputConfig != nil {
 		effort = strings.ToLower(strings.TrimSpace(aReq.OutputConfig.Effort))
 	}
@@ -94,16 +147,114 @@ func kiroRequestFor(target router.ResolvedTarget, aReq *protocol.AnthropicReques
 			effort = "medium"
 		case b <= 30000:
 			effort = "high"
-		default:
+		case b <= 50000:
+			effort = "xhigh"
+		case b <= 60000:
 			effort = "max"
+		default:
+			effort = "ultra"
 		}
 	}
 	m := strings.ToLower(target.Model.ID)
 	claudeOrAuto := strings.Contains(m, "claude") || m == "auto"
-	thinking = claudeOrAuto && ((aReq.Thinking != nil && aReq.Thinking.Type != "disabled") || (effort != "" && effort != "low"))
+	thinkingDisabled := aReq.Thinking != nil && aReq.Thinking.Type == "disabled"
+	thinking = claudeOrAuto && target.Model.Reasoning && !strings.EqualFold(target.Model.Thinking.Mode, "off") &&
+		!thinkingDisabled && !strings.EqualFold(effort, "off") && !strings.EqualFold(effort, "minimal") &&
+		(aReq.Thinking != nil || (effort != "" && effort != "low"))
+	if thinking && effort == "" {
+		effort = "medium"
+	}
+	if hasBudgetLimit {
+		effort, thinking = clampKiroEffortToBudgetLimit(effort, thinking, budgetLimit)
+	}
 	names = protocol.KiroToolNames(aReq)
+	return thinking, names, effort
+}
+
+// kiroRequestFor builds the Kiro body for a translated Anthropic request.
+func kiroRequestFor(target router.ResolvedTarget, aReq *protocol.AnthropicRequest, profile string) (body []byte, thinking bool, names map[string]string, effort string, err error) {
+	return kiroRequestForWithLimit(target, aReq, profile, 0, false)
+}
+
+func kiroRequestForWithLimit(target router.ResolvedTarget, aReq *protocol.AnthropicRequest, profile string, budgetLimit int, hasBudgetLimit bool) (body []byte, thinking bool, names map[string]string, effort string, err error) {
+	thinking, names, effort = resolveKiroThinkingAndEffort(target, aReq, budgetLimit, hasBudgetLimit)
 	body, err = protocol.BuildKiroRequest(aReq, target.Model.ID, profile, thinking, effort)
-	return body, thinking, names, err
+	return body, thinking, names, effort, err
+}
+
+// prepareKiroRequest translates the Gemini request to Anthropic once and
+// resolves Kiro thinking/effort/tool names so 403 token-refresh retries can
+// rebuild the Kiro wire body without re-translating.
+func prepareKiroRequest(target router.ResolvedTarget, gReq *protocol.GeminiRequest, isStream bool, approxInputTokens int) (preparedKiroRequest, error) {
+	if !target.Model.Reasoning || strings.EqualFold(target.Model.Thinking.Mode, "off") {
+		target.EffortOverride = ""
+	}
+	aReq, err := protocol.GeminiToAnthropic(gReq, protocol.TranslateOptions{
+		Model:             target.Model,
+		Stream:            isStream,
+		EffortOverride:    target.EffortOverride,
+		PromptCache:       false,
+		ApproxInputTokens: approxInputTokens,
+	})
+	if err != nil {
+		return preparedKiroRequest{}, err
+	}
+	if !target.Model.Reasoning || strings.EqualFold(target.Model.Thinking.Mode, "off") {
+		return preparedKiroRequest{
+			aReq:    aReq,
+			modelID: target.Model.ID,
+			names:   protocol.KiroToolNames(aReq),
+		}, nil
+	}
+
+	gen := gReq.GenerationConfig
+	hasExplicitBudget := target.Model.Thinking.BudgetTokens > 0 ||
+		(gen != nil && gen.ThinkingConfig != nil && gen.ThinkingConfig.ThinkingBudget > 0)
+	if target.EffortOverride == "" && aReq.OutputConfig == nil && aReq.Thinking != nil && aReq.Thinking.Type == "enabled" && !hasExplicitBudget {
+		effort := ""
+		if gen != nil && gen.ThinkingConfig != nil {
+			effort = strings.ToLower(strings.TrimSpace(gen.ThinkingConfig.ThinkingLevel))
+		}
+		if effort == "" {
+			effort = strings.ToLower(strings.TrimSpace(target.Model.Thinking.DefaultLevel))
+		}
+		if effort == "" {
+			effort = "high"
+		}
+		switch effort {
+		case "low", "medium", "high", "xhigh", "max", "ultra":
+			target.EffortOverride = effort
+		}
+	}
+
+	budgetLimit, hasBudgetLimit := kiroContextHeadroom(target.Model, approxInputTokens)
+	if gen != nil && gen.MaxOutputTokens > 0 && (!hasBudgetLimit || aReq.MaxTokens < budgetLimit) {
+		budgetLimit, hasBudgetLimit = aReq.MaxTokens, true
+	}
+	thinking, names, effort := resolveKiroThinkingAndEffort(target, aReq, budgetLimit, hasBudgetLimit)
+	return preparedKiroRequest{
+		aReq:     aReq,
+		modelID:  target.Model.ID,
+		thinking: thinking,
+		names:    names,
+		effort:   effort,
+	}, nil
+}
+
+// kiroRequestFromGemini retains effort-level intent when GeminiToAnthropic has
+// to translate it to a provider-specific token budget for Anthropic enabled mode.
+// Explicit budgets still use Kiro's tier mapping, subject to request limits.
+func kiroRequestFromGemini(target router.ResolvedTarget, gReq *protocol.GeminiRequest, isStream bool, profile string, approxTokens ...int) (body []byte, thinking bool, names map[string]string, effort string, err error) {
+	var approxInputTokens int
+	if len(approxTokens) > 0 {
+		approxInputTokens = approxTokens[0]
+	}
+	prep, err := prepareKiroRequest(target, gReq, isStream, approxInputTokens)
+	if err != nil {
+		return nil, false, nil, "", err
+	}
+	body, err = prep.buildBody(profile)
+	return body, prep.thinking, prep.names, prep.effort, err
 }
 
 func (s *Server) executeKiroTarget(
@@ -113,35 +264,40 @@ func (s *Server) executeKiroTarget(
 	target router.ResolvedTarget,
 	isStream bool,
 	wantSSE bool,
+	actualEffort *string,
+	approxTokens ...int,
 ) (int, int64, protocol.UsageSnapshot, error) {
-	aReq, err := protocol.GeminiToAnthropic(gReq, protocol.TranslateOptions{
-		Model:          target.Model,
-		Stream:         isStream,
-		EffortOverride: target.EffortOverride,
-		PromptCache:    false,
-	})
-	if err != nil {
-		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
+	var approxInputTokens int
+	if len(approxTokens) > 0 {
+		approxInputTokens = approxTokens[0]
 	}
 	apiKey := target.Provider.APIKey.Expose()
 	reqStart := time.Now()
 
-	a, err := auth.KiroAuthFor(ctx, apiKey, false)
+	a, err := kiroAuthFor(ctx, apiKey, false)
 	if err != nil {
 		return http.StatusUnauthorized, 0, protocol.UsageSnapshot{}, fmt.Errorf("Kiro: %w", err)
 	}
-	body, thinking, names, err := kiroRequestFor(target, aReq, a.Profile)
+	prep, err := prepareKiroRequest(target, gReq, isStream, approxInputTokens)
 	if err != nil {
 		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
+	}
+	body, err := prep.buildBody(a.Profile)
+	if err != nil {
+		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
+	}
+	thinking, names, effort := prep.thinking, prep.names, prep.effort
+	if actualEffort != nil {
+		*actualEffort = formatKiroEffort(thinking, effort)
 	}
 	res, err := s.kiroSend(ctx, a, body)
 	if err == nil && res.StatusCode == http.StatusForbidden {
 		// an expired or revoked token: refreshed, it goes once more
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 		_ = res.Body.Close()
-		a, err = auth.KiroAuthFor(ctx, apiKey, true)
+		a, err = kiroAuthFor(ctx, apiKey, true)
 		if err == nil {
-			body, thinking, names, err = kiroRequestFor(target, aReq, a.Profile)
+			body, err = prep.buildBody(a.Profile)
 			if err == nil {
 				res, err = s.kiroSend(ctx, a, body)
 			}
@@ -165,7 +321,7 @@ func (s *Server) executeKiroTarget(
 		if err != nil {
 			return http.StatusBadGateway, ttft, protocol.UsageSnapshot{}, fmt.Errorf("Kiro: %w", err)
 		}
-		gResp, usage := protocol.AnthropicUnaryToGemini(aResp, target.Ref)
+		gResp, usage := protocol.AnthropicUnaryToGemini(aResp, target.Ref, protocol.NewToolResponseContext(gReq))
 		w.Header().Set("X-BYOM-Provider", target.Provider.ID)
 		w.Header().Set("X-BYOM-Model", target.Model.ID)
 		w.Header().Set("X-BYOM-Route", target.Reason)
@@ -229,7 +385,7 @@ func (s *Server) executeKiroTarget(
 			flusher.Flush()
 		}
 		return nil
-	})
+	}, protocol.NewToolResponseContext(gReq))
 	_ = pr.Close()
 
 	if !wantSSE && streamErr == nil {

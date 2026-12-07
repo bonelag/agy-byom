@@ -132,16 +132,7 @@ func GeminiToOpenAI(req *GeminiRequest, opts TranslateOptions) (*OpenAIRequest, 
 		return nil, fmt.Errorf("empty gemini request")
 	}
 
-	maxOut := opts.Model.DefaultMaxOut
-	if maxOut <= 0 {
-		maxOut = 16384
-	}
-	if req.GenerationConfig != nil && req.GenerationConfig.MaxOutputTokens > 0 {
-		maxOut = req.GenerationConfig.MaxOutputTokens
-	}
-	if opts.Model.MaxTokens > 0 && maxOut > opts.Model.MaxTokens {
-		maxOut = opts.Model.MaxTokens
-	}
+	maxOut := resolveMaxOutputTokens(req, opts)
 
 	out := &OpenAIRequest{
 		Model:               opts.Model.ID,
@@ -320,12 +311,12 @@ func GeminiToOpenAI(req *GeminiRequest, opts TranslateOptions) (*OpenAIRequest, 
 	}
 
 	if opts.Model.Reasoning && !strings.EqualFold(opts.Model.Thinking.Mode, "off") {
-		effort := opts.EffortOverride
+		effort := strings.ToLower(strings.TrimSpace(opts.EffortOverride))
 		if effort == "" && req.GenerationConfig != nil && req.GenerationConfig.ThinkingConfig != nil {
 			effort = strings.ToLower(strings.TrimSpace(req.GenerationConfig.ThinkingConfig.ThinkingLevel))
 		}
 		if effort == "" {
-			effort = opts.Model.Thinking.DefaultLevel
+			effort = strings.ToLower(strings.TrimSpace(opts.Model.Thinking.DefaultLevel))
 		}
 		if effort != "" && !strings.EqualFold(effort, "off") {
 			out.ReasoningEffort = mapOpenAIEffort(effort)
@@ -341,7 +332,7 @@ func mapOpenAIEffort(effort string) string {
 		return "low"
 	case "medium":
 		return "medium"
-	case "high", "xhigh", "max":
+	case "high", "xhigh", "max", "ultra":
 		return "high"
 	default:
 		return "high"
@@ -359,7 +350,10 @@ func ValidateOpenAIUnary(resp *OpenAIResponse) error {
 	return nil
 }
 
-func OpenAIUnaryToGemini(resp *OpenAIResponse, modelLabel string) (*GeminiResponse, UsageSnapshot) {
+// OpenAIUnaryToGemini converts a Chat Completions response to Gemini. An
+// optional trailing *ToolResponseContext normalizes outgoing tool calls.
+func OpenAIUnaryToGemini(resp *OpenAIResponse, modelLabel string, toolCtxs ...*ToolResponseContext) (*GeminiResponse, UsageSnapshot) {
+	toolCtx := firstToolResponseContext(toolCtxs)
 	var usage UsageSnapshot
 	usage.ResponseID = resp.ID
 	if resp.Usage != nil {
@@ -394,6 +388,7 @@ func OpenAIUnaryToGemini(resp *OpenAIResponse, modelLabel string) (*GeminiRespon
 			}
 			for _, tc := range ch.Message.ToolCalls {
 				args := decodeToolArgs(tc.Function.Arguments)
+				args = NormalizeOutgoingToolCall(tc.Function.Name, args, toolCtx)
 				parts = append(parts, GeminiPart{
 					ThoughtSignature: PlaceholderThoughtSignature,
 					FunctionCall: &GeminiFunctionCall{
@@ -418,7 +413,10 @@ func OpenAIUnaryToGemini(resp *OpenAIResponse, modelLabel string) (*GeminiRespon
 	}, usage
 }
 
-func StreamOpenAIToGemini(src io.Reader, modelLabel string, emitChunk func(*GeminiResponse) error) (UsageSnapshot, error) {
+// StreamOpenAIToGemini reads a Chat Completions SSE stream. An optional
+// trailing *ToolResponseContext normalizes outgoing tool calls.
+func StreamOpenAIToGemini(src io.Reader, modelLabel string, emitChunk func(*GeminiResponse) error, toolCtxs ...*ToolResponseContext) (UsageSnapshot, error) {
+	toolCtx := firstToolResponseContext(toolCtxs)
 	var usage UsageSnapshot
 	type accTool struct {
 		id   string
@@ -558,6 +556,7 @@ func StreamOpenAIToGemini(src io.Reader, modelLabel string, emitChunk func(*Gemi
 			continue
 		}
 		args := decodeToolArgs(at.args.String())
+		args = NormalizeOutgoingToolCall(at.name, args, toolCtx)
 		if err := emitChunk(&GeminiResponse{
 			ResponseID:   usage.ResponseID,
 			ModelVersion: modelLabel,
