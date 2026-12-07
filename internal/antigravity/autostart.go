@@ -33,6 +33,9 @@ func ensureGatewayRunning(gatewayBaseURL string) {
 	if err != nil || strings.TrimSpace(exe) == "" {
 		return
 	}
+	if startGatewayViaService() {
+		return
+	}
 	cmd := exec.Command(exe, "serve")
 	configureDetachedProcess(cmd)
 	_ = cmd.Start()

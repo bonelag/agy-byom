@@ -23,6 +23,8 @@ try {
     & go build -trimpath -ldflags="-s -w" -o $Tmp .\cmd\agy-byom
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+    $PrevEAP = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    try { & schtasks /End /TN "agy-byom" 2>&1 | Out-Null } catch {} finally { $ErrorActionPreference = $PrevEAP }
     Get-Process -Name "agy-byom" -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -eq $BinPath } |
         ForEach-Object {

@@ -34,6 +34,19 @@ async function ensureGatewayRunning() {
   } catch {
     // Offline — try starting the local gateway daemon in the background.
   }
+  if (process.platform === 'win32') {
+    try {
+      const task = spawn('schtasks', ['/Run', '/TN', 'agy-byom'], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      task.unref();
+      return;
+    } catch {
+      // Fall through to direct detached spawn.
+    }
+  }
   const bin = resolveGatewayBinary();
   if (!bin) return;
   try {

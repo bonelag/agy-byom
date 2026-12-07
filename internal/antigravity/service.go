@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 )
 
 // launchAgentLabel is the LaunchAgent label used by agy-byom.
@@ -58,10 +59,7 @@ func UninstallService() (string, error) {
 	case "darwin":
 		return uninstallLaunchAgent(filepath.Join(home, "Library", "LaunchAgents", launchAgentLabel+".plist"))
 	case "windows":
-		appData := os.Getenv("APPDATA")
-		vbsPath := filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "agy-byom.vbs")
-		_ = os.Remove(vbsPath)
-		return "Removed Windows Startup launcher: " + vbsPath + " (stop any running agy-byom.exe from Task Manager if needed)", nil
+		return uninstallWindowsService()
 	default:
 		return "", fmt.Errorf("unsupported OS %q", runtime.GOOS)
 	}
@@ -209,30 +207,165 @@ func buildLaunchAgentPlist(absBin, logPath string) string {
 `, xmlEscape(absBin), xmlEscape(logPath), xmlEscape(logPath))
 }
 
+const windowsTaskName = "agy-byom"
+
+func windowsServiceVBSPath(appData string) string {
+	return filepath.Join(appData, "agy-byom", "run-service.vbs")
+}
+
+func windowsLegacyStartupVBSPath(appData string) string {
+	return filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "agy-byom.vbs")
+}
+
+func currentWindowsUserID() string {
+	user := strings.TrimSpace(os.Getenv("USERNAME"))
+	if user == "" {
+		return ""
+	}
+	if domain := strings.TrimSpace(os.Getenv("USERDOMAIN")); domain != "" {
+		return domain + `\` + user
+	}
+	return user
+}
+
 func installWindowsStartup(absBin string) (string, error) {
 	appData := os.Getenv("APPDATA")
 	if strings.TrimSpace(appData) == "" {
 		return "", fmt.Errorf("APPDATA environment variable not set")
 	}
-	dir := filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+
+	// Prefer a per-user Windows Scheduled Task so agy-byom.exe serve runs under
+	// Task Scheduler (svchost.exe), completely detached from Antigravity and
+	// terminal job objects, starts at logon, never hits the 72h limit, and
+	// auto-restarts on failure.
+	serviceVBS := windowsServiceVBSPath(appData)
+	if err := os.MkdirAll(filepath.Dir(serviceVBS), 0o700); err != nil {
 		return "", err
 	}
-	vbsPath := filepath.Join(dir, "agy-byom.vbs")
-	content := buildWindowsStartupVBS(absBin)
-	if err := os.WriteFile(vbsPath, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(serviceVBS, []byte(buildWindowsSupervisedVBS(absBin)), 0o644); err != nil {
 		return "", err
 	}
-	// Start background gateway immediately so Windows users don't need to log out/in first.
+
+	xmlPath := filepath.Join(filepath.Dir(serviceVBS), "task.xml")
+	taskXML := buildWindowsTaskXML(serviceVBS, currentWindowsUserID())
+	if err := os.WriteFile(xmlPath, encodeUTF16LEWithBOM(taskXML), 0o600); err == nil {
+		defer os.Remove(xmlPath)
+		_, _ = runServiceCmd("schtasks", "/End", "/TN", windowsTaskName)
+		if _, err := runServiceCmd("schtasks", "/Create", "/TN", windowsTaskName, "/XML", xmlPath, "/F"); err == nil {
+			// Remove legacy Startup folder VBS so Windows does not launch a second copy at logon.
+			_ = os.Remove(windowsLegacyStartupVBSPath(appData))
+			if out, runErr := runServiceCmd("schtasks", "/Run", "/TN", windowsTaskName); runErr != nil {
+				return "", wrapServiceCmdErr("Windows Scheduled Task", windowsTaskName, "schtasks /Run /TN "+windowsTaskName, out, runErr, "run \"agy-byom serve\" manually to verify")
+			}
+			return fmt.Sprintf("Installed and started Windows Scheduled Task %q (persistent background service via %s)", windowsTaskName, serviceVBS), nil
+		}
+	}
+
+	// Fallback when Task Scheduler is unavailable (e.g. restricted policy): Startup folder VBS.
+	vbsPath := windowsLegacyStartupVBSPath(appData)
+	if err := os.MkdirAll(filepath.Dir(vbsPath), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(vbsPath, []byte(buildWindowsStartupVBS(absBin)), 0o644); err != nil {
+		return "", err
+	}
 	if err := exec.Command("wscript.exe", vbsPath).Start(); err != nil {
 		_ = exec.Command(absBin, "serve").Start()
 	}
 	return fmt.Sprintf("Installed and started Windows Startup launcher at %s", vbsPath), nil
 }
 
+func uninstallWindowsService() (string, error) {
+	_, _ = runServiceCmd("schtasks", "/End", "/TN", windowsTaskName)
+	_, _ = runServiceCmd("schtasks", "/Delete", "/TN", windowsTaskName, "/F")
+	appData := os.Getenv("APPDATA")
+	if strings.TrimSpace(appData) != "" {
+		_ = os.Remove(windowsServiceVBSPath(appData))
+		_ = os.Remove(windowsLegacyStartupVBSPath(appData))
+	}
+	return fmt.Sprintf("Removed Windows Scheduled Task %q and Startup launcher", windowsTaskName), nil
+}
+
 func buildWindowsStartupVBS(absBin string) string {
 	escaped := strings.ReplaceAll(absBin, `"`, `""`)
 	return fmt.Sprintf("Set WshShell = CreateObject(\"WScript.Shell\")\r\nWshShell.Run \"\"\"%s\"\" serve\", 0, False\r\n", escaped)
+}
+
+// buildWindowsSupervisedVBS runs `agy-byom.exe serve` hidden (window style 0)
+// and waits for it to exit (bWaitOnReturn = True) so Windows Task Scheduler
+// tracks the live process, enforces MultipleInstancesPolicy=IgnoreNew, and
+// triggers RestartOnFailure if it exits unexpectedly.
+func buildWindowsSupervisedVBS(absBin string) string {
+	escaped := strings.ReplaceAll(absBin, `"`, `""`)
+	return fmt.Sprintf("Set WshShell = CreateObject(\"WScript.Shell\")\r\nWScript.Quit WshShell.Run(\"\"\"%s\"\" serve\", 0, True)\r\n", escaped)
+}
+
+func encodeUTF16LEWithBOM(s string) []byte {
+	u16 := utf16.Encode([]rune(s))
+	out := make([]byte, 2+len(u16)*2)
+	out[0], out[1] = 0xFF, 0xFE
+	for i, v := range u16 {
+		out[2+i*2] = byte(v)
+		out[2+i*2+1] = byte(v >> 8)
+	}
+	return out
+}
+
+func buildWindowsTaskXML(vbsPath, userID string) string {
+	userBlock := ""
+	principalUser := ""
+	if strings.TrimSpace(userID) != "" {
+		escUser := xmlEscape(userID)
+		userBlock = "\r\n      <UserId>" + escUser + "</UserId>"
+		principalUser = "\r\n      <UserId>" + escUser + "</UserId>"
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Antigravity BYOM Local Gateway (agy-byom)</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>%s
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">%s
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>wscript.exe</Command>
+      <Arguments>//B //Nologo "%s"</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+`, userBlock, principalUser, xmlEscape(vbsPath))
 }
 
 func quoteSystemdArg(s string) string {

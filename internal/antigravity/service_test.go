@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 func mockServiceRunner(t *testing.T, fn func(name string, args ...string) ([]byte, error)) {
@@ -228,5 +229,75 @@ func TestInstallLaunchAgentFailureSurfacesActionableError(t *testing.T) {
 		if !strings.Contains(errText, want) {
 			t.Fatalf("error %q missing expected detail %q", errText, want)
 		}
+	}
+}
+
+func TestInstallWindowsScheduledTaskSuccess(t *testing.T) {
+	appData := t.TempDir()
+	t.Setenv("APPDATA", appData)
+	t.Setenv("USERNAME", "alice")
+	t.Setenv("USERDOMAIN", "WORKSTATION")
+
+	// Pre-create a legacy Startup folder VBS to verify it gets cleaned up.
+	legacyVBS := windowsLegacyStartupVBSPath(appData)
+	if err := os.MkdirAll(filepath.Dir(legacyVBS), 0o755); err != nil {
+		t.Fatalf("mkdir legacy startup: %v", err)
+	}
+	if err := os.WriteFile(legacyVBS, []byte("legacy"), 0o644); err != nil {
+		t.Fatalf("write legacy vbs: %v", err)
+	}
+
+	var calls [][]string
+	var capturedXML string
+	mockServiceRunner(t, func(name string, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string{name}, args...))
+		if name == "schtasks" && len(args) >= 5 && args[0] == "/Create" && args[3] == "/XML" {
+			raw, err := os.ReadFile(args[4])
+			if err != nil {
+				t.Fatalf("read task xml: %v", err)
+			}
+			if len(raw) < 2 || raw[0] != 0xFF || raw[1] != 0xFE {
+				t.Fatalf("expected UTF-16LE BOM in task.xml, got %x", raw[:min(4, len(raw))])
+			}
+			u16 := make([]uint16, (len(raw)-2)/2)
+			for i := range u16 {
+				u16[i] = uint16(raw[2+i*2]) | uint16(raw[2+i*2+1])<<8
+			}
+			capturedXML = string(utf16.Decode(u16))
+		}
+		return nil, nil
+	})
+
+	msg, err := installWindowsStartup(`C:\Users\alice\AppData\Local\agy-byom\bin\agy-byom.exe`)
+	if err != nil {
+		t.Fatalf("installWindowsStartup: %v", err)
+	}
+	if !strings.Contains(msg, "Windows Scheduled Task") {
+		t.Fatalf("unexpected msg: %q", msg)
+	}
+	if _, err := os.Stat(legacyVBS); !os.IsNotExist(err) {
+		t.Errorf("expected legacy Startup VBS %s to be removed", legacyVBS)
+	}
+	serviceVBS := windowsServiceVBSPath(appData)
+	vbsRaw, err := os.ReadFile(serviceVBS)
+	if err != nil {
+		t.Fatalf("read supervised VBS: %v", err)
+	}
+	if !strings.Contains(string(vbsRaw), `, 0, True)`) {
+		t.Fatalf("expected supervised VBS with bWaitOnReturn=True, got:\n%s", vbsRaw)
+	}
+	for _, want := range []string{
+		"<UserId>WORKSTATION\\alice</UserId>",
+		"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+		"<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+		"<RestartOnFailure>",
+		"<Command>wscript.exe</Command>",
+	} {
+		if !strings.Contains(capturedXML, want) {
+			t.Errorf("task XML missing %q:\n%s", want, capturedXML)
+		}
+	}
+	if len(calls) != 3 || calls[1][1] != "/Create" || calls[2][0] != "schtasks" || calls[2][1] != "/Run" {
+		t.Fatalf("unexpected schtasks calls: %#v", calls)
 	}
 }

@@ -18,3 +18,9 @@ func configureDetachedProcess(cmd *exec.Cmd) {
 		CreationFlags: createNoWindow | detachedProcess,
 	}
 }
+
+func startGatewayViaService() bool {
+	cmd := exec.Command("schtasks", "/Run", "/TN", windowsTaskName)
+	configureDetachedProcess(cmd)
+	return cmd.Run() == nil
+}

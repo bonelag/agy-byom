@@ -12,3 +12,7 @@ func configureDetachedProcess(cmd *exec.Cmd) {
 		Setsid: true,
 	}
 }
+
+func startGatewayViaService() bool {
+	return false
+}

@@ -86,7 +86,9 @@ if (-not $SkipDownload) {
             if ($Actual -ne $Expected) { throw "Checksum mismatch for $Asset - aborting." }
             Write-Host "Checksum verified"
         }
-        # Stop any running agy-byom instance from BinPath so Windows allows replacing the binary.
+        # Stop any running agy-byom Scheduled Task / process from BinPath so Windows allows replacing the binary.
+        $PrevEAP = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+        try { & schtasks /End /TN "agy-byom" 2>&1 | Out-Null } catch {} finally { $ErrorActionPreference = $PrevEAP }
         Get-Process -Name "agy-byom" -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -eq $BinPath } |
             ForEach-Object {
