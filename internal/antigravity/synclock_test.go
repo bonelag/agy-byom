@@ -27,6 +27,7 @@ func isolateSyncEnv(t *testing.T) (dir string, cfg config.Config) {
 	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "xdg"))
 	t.Setenv("SHELL", "/bin/sh")
+	t.Cleanup(setWindowsEnvStoreForTest(newMemWindowsEnvStore()))
 
 	cfg = config.DefaultConfig()
 	cfg.Antigravity.SettingsPath = filepath.Join(dir, "settings.json")

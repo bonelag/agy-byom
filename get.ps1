@@ -165,6 +165,6 @@ Write-Host "==> Running diagnostics..."
 
 Write-Host ""
 Write-Host "Ready!"
-Write-Host "  1. Close Antigravity and relaunch via the 'Antigravity (BYOM)' shortcut on Desktop or Start Menu"
+Write-Host "  1. Close and reopen Antigravity directly (no shortcut required; Windows user env vars are configured automatically)"
 Write-Host "  2. Open Antigravity -> BYOM Studio sidecar and pick a provider preset, Detect Local, or Sign in with ChatGPT."
 Write-Host "  3. Save & Apply - your models appear in the picker, Orchestrator, and Executor."

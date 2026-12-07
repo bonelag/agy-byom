@@ -103,6 +103,6 @@ Write-Host "==> Running diagnostics..."
 
 Write-Host ""
 Write-Host "Ready!"
-Write-Host "  1. Close Antigravity and relaunch via the 'Antigravity (BYOM)' shortcut on Desktop or Start Menu"
+Write-Host "  1. Close and reopen Antigravity directly (no shortcut required; Windows user env vars are configured automatically)"
 Write-Host "  2. Open Antigravity -> right pane -> BYOM Studio"
 Write-Host "  3. Add a provider, paste your Base URL & API key, pick or fetch models, and click Save & Apply."

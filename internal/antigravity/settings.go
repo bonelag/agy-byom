@@ -236,6 +236,7 @@ func ApplySync(cfg config.Config) (SyncStatus, error) {
 	defer unlock()
 
 	hookBefore := snapshotPaths(desktopHookApplyPaths())
+	winEnvBefore := snapshotWindowsUserEnv()
 	if !needsCloudCodeHook(cfg) {
 		if _, err := RemoveDesktopHook(); err != nil {
 			return SyncStatus{}, fmt.Errorf("remove desktop env hook: %w", err)
@@ -245,7 +246,7 @@ func ApplySync(cfg config.Config) (SyncStatus, error) {
 			return SyncStatus{}, fmt.Errorf("install desktop env hook: %w", err)
 		}
 	}
-	desktopChanged := pathsChanged(hookBefore, desktopHookApplyPaths())
+	desktopChanged := pathsChanged(hookBefore, desktopHookApplyPaths()) || winEnvBefore != snapshotWindowsUserEnv()
 
 	cliChanged, err := applyCLISettingsWithChange(cfg)
 	if err != nil {

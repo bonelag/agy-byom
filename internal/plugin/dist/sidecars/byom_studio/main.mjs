@@ -1,7 +1,54 @@
-import { readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { SidecarApp, Response } from 'sidecar_sdk';
 
 const GATEWAY = (process.env.AGY_BYOM_URL || 'http://127.0.0.1:24180').replace(/\/+$/, '');
+
+let lastAutoStartAttempt = 0;
+
+function resolveGatewayBinary() {
+  const candidates = [];
+  if (process.platform === 'win32') {
+    if (process.env.LOCALAPPDATA) {
+      candidates.push(join(process.env.LOCALAPPDATA, 'agy-byom', 'bin', 'agy-byom.exe'));
+    }
+    candidates.push(join(homedir(), '.local', 'bin', 'agy-byom.exe'));
+  } else {
+    candidates.push(join(homedir(), '.local', 'bin', 'agy-byom'));
+  }
+  for (const c of candidates) {
+    if (c && existsSync(c)) return c;
+  }
+  return '';
+}
+
+async function ensureGatewayRunning() {
+  const now = Date.now();
+  if (now - lastAutoStartAttempt < 15000) return;
+  lastAutoStartAttempt = now;
+  try {
+    const r = await fetch(`${GATEWAY}/healthz`, { signal: AbortSignal.timeout(800) });
+    if (r.ok) return;
+  } catch {
+    // Offline — try starting the local gateway daemon in the background.
+  }
+  const bin = resolveGatewayBinary();
+  if (!bin) return;
+  try {
+    const child = spawn(bin, ['serve'], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.unref();
+  } catch {
+    // Best-effort only.
+  }
+}
+
+ensureGatewayRunning();
 
 async function proxyGateway(path, opts = {}, timeoutMs = 20000) {
   try {
@@ -22,6 +69,7 @@ async function proxyGateway(path, opts = {}, timeoutMs = 20000) {
       contentType: 'application/json; charset=utf-8',
     });
   } catch (err) {
+    ensureGatewayRunning();
     return new Response(JSON.stringify({ offline: true, error: String(err?.message || err) }), {
       status: 503,
       contentType: 'application/json; charset=utf-8',

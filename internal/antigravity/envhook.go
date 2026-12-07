@@ -81,9 +81,9 @@ func GetDesktopHookStatus() DesktopHookStatus {
 	if runtime.GOOS == "windows" {
 		_, err := os.Stat(envPath)
 		return DesktopHookStatus{
-			Installed: err == nil,
+			Installed: err == nil && isWindowsUserEnvInstalled(),
 			EnvFile:   envPath,
-			RCFile:    envPath,
+			RCFile:    "HKCU\\Environment",
 		}
 	}
 	targets := detectShellRCFiles()
@@ -188,6 +188,9 @@ if not "%%AGY_EXE%%"=="" (
 		cmdScript = strings.ReplaceAll(cmdScript, "\n", "\r\n")
 		if err := os.WriteFile(envPath, []byte(cmdScript), 0o644); err != nil {
 			return DesktopHookStatus{}, err
+		}
+		if _, err := installWindowsUserEnv(baseURL); err != nil {
+			return DesktopHookStatus{}, fmt.Errorf("set Windows user environment: %w", err)
 		}
 		return GetDesktopHookStatus(), nil
 	}
@@ -300,7 +303,8 @@ func RemoveDesktopHook() (DesktopHookStatus, error) {
 		_ = os.Remove(envPath)
 	}
 	if runtime.GOOS == "windows" {
-		return GetDesktopHookStatus(), nil
+		_, err := removeWindowsUserEnv()
+		return GetDesktopHookStatus(), err
 	}
 	home, err := os.UserHomeDir()
 	var candidates []string

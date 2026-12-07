@@ -34,6 +34,7 @@ type rpcError struct {
 // agy-byom telemetry and routing tools to Antigravity agents.
 func RunMCPServer(gatewayBaseURL string) error {
 	gatewayBaseURL = strings.TrimRight(gatewayBaseURL, "/")
+	go ensureGatewayRunning(gatewayBaseURL)
 	client := &http.Client{Timeout: 4 * time.Second}
 
 	scanner := bufio.NewScanner(os.Stdin)
