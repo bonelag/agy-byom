@@ -143,11 +143,48 @@ type RequestSignals struct {
 	HasImage          bool
 	HasVideo          bool
 	HasTools          bool
+	IsCompaction      bool
 	SubagentMode      string
 	MessageCount      int
 	ApproxInputTokens int
 	SystemPreview     string
 	LastUserPreview   string
+}
+
+func isEstimatedMediaMIME(mime string) bool {
+	return isMimePrefix(mime, "image/") ||
+		isMimePrefix(mime, "video/") ||
+		isMimePrefix(mime, "audio/") ||
+		strings.EqualFold(strings.TrimSpace(mime), "application/pdf")
+}
+
+func estimateGeminiPartMetrics(p GeminiPart, depth int) (chars, media int) {
+	chars = len(p.Text)
+	if p.InlineData != nil && isEstimatedMediaMIME(p.InlineData.MimeType) {
+		media++
+	}
+	if p.FileData != nil && isEstimatedMediaMIME(p.FileData.MimeType) {
+		media++
+	}
+	if p.FunctionCall != nil {
+		if b, err := json.Marshal(p.FunctionCall); err == nil {
+			chars += len(b)
+		}
+	}
+	if p.FunctionResponse != nil {
+		chars += len(p.FunctionResponse.Name) + len(p.FunctionResponse.ID)
+		if b, err := json.Marshal(p.FunctionResponse.Response); err == nil {
+			chars += len(b)
+		}
+		if depth < 4 {
+			for _, nested := range p.FunctionResponse.Parts {
+				c, m := estimateGeminiPartMetrics(nested, depth+1)
+				chars += c
+				media += m
+			}
+		}
+	}
+	return chars, media
 }
 
 func ExtractRequestSignals(req *GeminiRequest) RequestSignals {
@@ -156,6 +193,7 @@ func ExtractRequestSignals(req *GeminiRequest) RequestSignals {
 		return sig
 	}
 	sig.MessageCount = len(req.Contents)
+	sig.IsCompaction = IsCompactionRequest(req)
 	toolNames := make(map[string]bool)
 	for _, t := range req.Tools {
 		if len(t.FunctionDeclarations) > 0 {
@@ -169,53 +207,91 @@ func ExtractRequestSignals(req *GeminiRequest) RequestSignals {
 	}
 	sig.SubagentMode = detectSubagentMode(req, toolNames)
 
-	totalChars := 0
+	totalChars, imageTokens := 0, 0
+	var inspectPart func(GeminiPart, int)
+	inspectPart = func(p GeminiPart, depth int) {
+		if depth == 0 {
+			chars, images := estimateGeminiPartMetrics(p, 0)
+			totalChars += chars
+			imageTokens += images * 1024
+		}
+		inspectMIME := func(mime string) {
+			if isMimePrefix(mime, "image/") {
+				sig.HasImage = true
+			} else if isMimePrefix(mime, "video/") {
+				sig.HasVideo = true
+			}
+		}
+		if p.InlineData != nil {
+			inspectMIME(p.InlineData.MimeType)
+		}
+		if p.FileData != nil {
+			inspectMIME(p.FileData.MimeType)
+		}
+		if p.FunctionResponse != nil && depth < 4 {
+			for _, nested := range p.FunctionResponse.Parts {
+				inspectPart(nested, depth+1)
+			}
+		}
+	}
 	if sys := req.EffectiveSystem(); sys != nil {
 		for _, p := range sys.Parts {
-			totalChars += len(p.Text)
+			inspectPart(p, 0)
 			if sig.SystemPreview == "" && p.Text != "" {
 				sig.SystemPreview = truncate(p.Text, 300)
 			}
 		}
 	}
-
 	for _, c := range req.Contents {
 		for _, p := range c.Parts {
-			totalChars += len(p.Text)
-			if p.InlineData != nil {
-				if isMimePrefix(p.InlineData.MimeType, "image/") {
-					sig.HasImage = true
-				} else if isMimePrefix(p.InlineData.MimeType, "video/") {
-					sig.HasVideo = true
-				}
-			}
-			if p.FileData != nil {
-				if isMimePrefix(p.FileData.MimeType, "image/") {
-					sig.HasImage = true
-				} else if isMimePrefix(p.FileData.MimeType, "video/") {
-					sig.HasVideo = true
-				}
-			}
-			if p.FunctionCall != nil {
-				if b, err := json.Marshal(p.FunctionCall); err == nil {
-					totalChars += len(b)
-				}
-			}
-			if p.FunctionResponse != nil {
-				if b, err := json.Marshal(p.FunctionResponse); err == nil {
-					totalChars += len(b)
-				}
-			}
+			inspectPart(p, 0)
 			if (c.Role == "" || c.Role == "user") && p.Text != "" {
 				sig.LastUserPreview = truncate(p.Text, 300)
 			}
 		}
 	}
-
 	if totalChars > 0 {
 		sig.ApproxInputTokens = max(1, totalChars/4)
 	}
+	sig.ApproxInputTokens += imageTokens
 	return sig
+}
+
+// IsCompactionRequest recognizes only complete, plain-text final-turn
+// fingerprints; quoted history and ordinary summary requests are excluded.
+func IsCompactionRequest(req *GeminiRequest) bool {
+	if req == nil || len(req.Contents) == 0 {
+		return false
+	}
+	last := req.Contents[len(req.Contents)-1]
+	if last.Role != "user" || len(last.Parts) == 0 {
+		return false
+	}
+	texts := make([]string, 0, len(last.Parts))
+	for _, p := range last.Parts {
+		if p.Thought || p.ThoughtSignature != "" || p.InlineData != nil || p.FileData != nil || p.FunctionCall != nil || p.FunctionResponse != nil {
+			return false
+		}
+		texts = append(texts, p.Text)
+	}
+	text := strings.Join(strings.Fields(strings.Join(texts, "\n")), " ")
+	containsAll := func(values ...string) bool {
+		for _, v := range values {
+			if !strings.Contains(text, v) {
+				return false
+			}
+		}
+		return true
+	}
+	legacy := strings.HasPrefix(text, "You have been working on the task described above but have not yet completed it. Write a continuation summary that will allow you (or another instance of yourself) to resume work efficiently in a future context window where the full conversation history will NOT be available") &&
+		containsAll("Do not call any tools, simply just provide the summary based on the information available in the current context window.",
+			"1. **Task Overview**", "2. **Progress**", "3. **Key Findings**", "4. **Active Context**", "5. **Next Steps**", "6. **Commitments & Constraints**") &&
+		strings.HasSuffix(text, "Wrap your response in <summary></summary> tags.")
+	session := strings.HasPrefix(text, "Your main task now is to generate a continuation summary of this session.") &&
+		containsAll("Another agent will read ONLY this summary to continue the work.",
+			"1. Outstanding User Requests", "2. User Knowledge", "3. Work Accomplished", "4. Model Knowledge", "5. Files and Code", "6. Current Work and Next Steps") &&
+		strings.HasSuffix(text, "Do not call any tools. You must respond directly with the summary without calling any tools or attempting further investigation.")
+	return legacy || session
 }
 
 func detectSubagentMode(req *GeminiRequest, toolNames map[string]bool) string {

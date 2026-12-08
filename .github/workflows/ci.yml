@@ -46,6 +46,9 @@ jobs:
       - name: JS syntax
         run: |
           node --check plugin/sidecars/byom_studio/main.mjs
+          node --check plugin/sidecars/byom_studio/autostart.mjs
+      - name: Studio autostart regression
+        run: node --test tests/studio_autostart_test.mjs
       - name: Shell syntax
         if: runner.os != 'Windows'
         shell: bash

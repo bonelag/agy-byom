@@ -89,21 +89,32 @@ type ThinkingConfig struct {
 	BudgetTokens int      `json:"budgetTokens,omitempty"`
 }
 
+type ModelPricingConfig struct {
+	InputPerM       float64 `json:"inputPerM"`
+	OutputPerM      float64 `json:"outputPerM"`
+	CacheReadPerM   float64 `json:"cacheReadPerM"`
+	CacheCreatePerM float64 `json:"cacheCreatePerM,omitempty"`
+}
+
 type ModelConfig struct {
-	ID            string         `json:"id"`    // Upstream model ID, e.g., "MiniMax-M3.1-Flash"
-	Alias         string         `json:"alias"` // Short alias exposed to Antigravity, e.g., "minimax-m3.1-flash"
-	Name          string         `json:"name"`  // Human-readable name
-	Enabled       bool           `json:"enabled"`
-	Inputs        []string       `json:"inputs"` // ["text"], ["text","image","video"]
-	Reasoning     bool           `json:"reasoning"`
-	Thinking      ThinkingConfig `json:"thinking"`
-	ContextWindow int            `json:"contextWindow"`
-	MaxTokens     int            `json:"maxTokens"`
-	DefaultMaxOut int            `json:"defaultMaxOut"` // Safe default max_tokens when client omits it
-	SupportsTools bool           `json:"supportsTools"`
-	Roles         []string       `json:"roles,omitempty"`    // Optional: ["orchestrator","executor"]; empty allows both
-	Priority      int            `json:"priority,omitempty"` // Lower = preferred for tie-break
-	Tags          []string       `json:"tags,omitempty"`     // e.g., ["unlimited", "fast"]
+	ID                string              `json:"id"`    // Upstream model ID, e.g., "MiniMax-M3.1-Flash"
+	Alias             string              `json:"alias"` // Short alias exposed to Antigravity, e.g., "minimax-m3.1-flash"
+	Name              string              `json:"name"`  // Human-readable name
+	Enabled           bool                `json:"enabled"`
+	Inputs            []string            `json:"inputs"` // ["text"], ["text","image","video"]
+	Reasoning         bool                `json:"reasoning"`
+	Thinking          ThinkingConfig      `json:"thinking"`
+	ContextWindow     int                 `json:"contextWindow"`
+	MaxTokens         int                 `json:"maxTokens"`
+	DefaultMaxOut     int                 `json:"defaultMaxOut"` // Safe default max_tokens when client omits it
+	SupportsTools     bool                `json:"supportsTools"`
+	Roles             []string            `json:"roles,omitempty"`    // Optional: ["orchestrator","executor"]; empty allows both
+	Priority          int                 `json:"priority,omitempty"` // Lower = preferred for tie-break
+	Tags              []string            `json:"tags,omitempty"`     // e.g., ["unlimited", "fast"]
+	PreserveReasoning bool                `json:"preserveReasoning,omitempty"`
+	CompactionEffort  string              `json:"compactionEffort,omitempty"`
+	SystemPrompt      string              `json:"systemPrompt,omitempty"`
+	Pricing           *ModelPricingConfig `json:"pricing,omitempty"`
 }
 
 // AllowsRole reports whether the model is permitted in the given Orchestrator
@@ -139,9 +150,10 @@ type RoutingConfig struct {
 	TierMap                map[string]string              `json:"tierMap"`      // flash, flash_lite, pro -> "provider/model"
 	SubagentRoutes         map[string]SubagentRouteConfig `json:"subagentRoutes,omitempty"`
 	SubagentRoutingEnabled *bool                          `json:"subagentRoutingEnabled,omitempty"`
-	BackgroundGuard        bool                           `json:"backgroundGuard"`     // Detect title/compact/btw -> route to fast model + low effort
-	BackgroundModel        string                         `json:"backgroundModel"`     // e.g., "minimax/MiniMax-M3.1-Flash"
-	BackgroundEffort       string                         `json:"backgroundEffort"`    // e.g., "minimal"
+	BackgroundGuard        bool                           `json:"backgroundGuard"`  // Detect title/compact/btw -> route to fast model + low effort
+	BackgroundModel        string                         `json:"backgroundModel"`  // e.g., "minimax/MiniMax-M3.1-Flash"
+	BackgroundEffort       string                         `json:"backgroundEffort"` // e.g., "minimal"
+	CompactionEffort       string                         `json:"compactionEffort,omitempty"`
 	MultimodalAutoRoute    bool                           `json:"multimodalAutoRoute"` // Auto-route image/video requests to multimodal model
 	MultimodalModel        string                         `json:"multimodalModel"`     // e.g., "qwen/qwen4-max"
 	FallbackEnabled        bool                           `json:"fallbackEnabled"`
@@ -176,6 +188,7 @@ type AntigravityConfig struct {
 	// to Antigravity's orchestrator-model-roles orchestrators allowlist.
 	ExtraOrchestrators []string `json:"extraOrchestrators,omitempty"`
 	SyncedModels       []string `json:"syncedModels,omitempty"`
+	EnableContextTrim  bool     `json:"enableContextTrim,omitempty"`
 }
 
 // IsSubagentEffortSupported reports whether a normalized subagent effort can be applied.

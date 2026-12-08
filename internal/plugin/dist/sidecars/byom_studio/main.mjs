@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { spawn } from 'node:child_process';
+import { launchGateway } from './autostart.mjs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { SidecarApp, Response } from 'sidecar_sdk';
@@ -34,31 +34,7 @@ async function ensureGatewayRunning() {
   } catch {
     // Offline — try starting the local gateway daemon in the background.
   }
-  if (process.platform === 'win32') {
-    try {
-      const task = spawn('schtasks', ['/Run', '/TN', 'agy-byom'], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-      task.unref();
-      return;
-    } catch {
-      // Fall through to direct detached spawn.
-    }
-  }
-  const bin = resolveGatewayBinary();
-  if (!bin) return;
-  try {
-    const child = spawn(bin, ['serve'], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    child.unref();
-  } catch {
-    // Best-effort only.
-  }
+  await launchGateway({ gatewayURL: GATEWAY, resolveBinary: resolveGatewayBinary });
 }
 
 ensureGatewayRunning();
@@ -110,6 +86,10 @@ const app = new SidecarApp();
 app.page('/', () => new Response(loadHTML(), { contentType: 'text/html; charset=utf-8' }));
 
 app.api('/api/overview', () => proxyGateway('/api/v1/overview'), 'GET');
+app.api('/api/presets', () => proxyGateway('/api/v1/presets'), 'GET');
+app.api('/api/config/export', () => proxyGateway('/api/v1/config/export?format=json'), 'GET');
+app.api('/api/config/export/base64', () => proxyGateway('/api/v1/config/export?format=base64'), 'GET');
+app.api('/api/config/import', (data) => proxyGateway('/api/v1/config/import', { method: 'POST', body: JSON.stringify(data || {}) }), 'POST');
 app.api('/api/config', () => proxyGateway('/api/v1/config'), 'GET');
 app.api('/api/config', (data) => proxyGateway('/api/v1/config?sync=1', { method: 'PUT', body: JSON.stringify(data || {}) }), 'PUT');
 app.api('/api/test', (data) => proxyGateway('/api/v1/providers/test', {

@@ -30,7 +30,7 @@ func replaceFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	const maxAttempts = 12
+	const maxAttempts = 20
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		r1, _, callErr := moveFileExW.Call(
@@ -49,7 +49,7 @@ func replaceFile(src, dst string) error {
 		}
 		lastErr = callErr
 		if attempt < maxAttempts-1 {
-			time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
+			time.Sleep(min(time.Duration(attempt+1)*5*time.Millisecond, 30*time.Millisecond))
 		}
 	}
 	return lastErr

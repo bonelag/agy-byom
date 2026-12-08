@@ -169,30 +169,33 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 	}
 
 	var input []any
+	var developerPrefix string
 
-	// 1. System prompt
+	// 1. Keep the IDE instruction before model-specific guidance.
+	var systemTexts []string
 	if sys := req.EffectiveSystem(); sys != nil {
-		var texts []string
 		for _, p := range sys.Parts {
 			if strings.TrimSpace(p.Text) != "" {
-				texts = append(texts, p.Text)
+				systemTexts = append(systemTexts, p.Text)
 			}
 		}
-		if len(texts) > 0 {
-			joined := strings.Join(texts, "\n\n")
-			switch {
-			case opts.CodexBackend:
-				// Codex requires non-empty instructions; system text goes here.
-				out.Instructions = joined
-			case opts.Subscription:
-				// ChatGPT subscription caches leading developer messages cleanly
-				input = append(input, ResponsesInputMessage{
-					Role:    "developer",
-					Content: joined,
-				})
-			default:
-				out.Instructions = joined
-			}
+	}
+	if prompt := strings.TrimSpace(opts.Model.SystemPrompt); prompt != "" {
+		systemTexts = append(systemTexts, prompt)
+	}
+	if len(systemTexts) > 0 {
+		joined := strings.Join(systemTexts, "\n\n")
+		switch {
+		case opts.CodexBackend && opts.PromptCache && !opts.SkipCache &&
+			(opts.Model.ID == "gpt-6.2-astra" || opts.Model.ID == "gpt-6.2-sol"):
+			developerPrefix = joined
+		case opts.CodexBackend:
+			out.Instructions = joined
+		case opts.Subscription:
+			// ChatGPT subscription caches leading developer messages cleanly
+			input = append(input, ResponsesInputMessage{Role: "developer", Content: joined})
+		default:
+			out.Instructions = joined
 		}
 	}
 	if opts.CodexBackend && strings.TrimSpace(out.Instructions) == "" {
@@ -265,33 +268,85 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 		}
 		var textParts []string
 		var multiParts []ResponsesInputPart
+		var toolTextParts []string
+		var toolMultiParts []ResponsesInputPart
 		var toolOutputs []ResponsesFunctionOutputItem
 		hasMedia := false
+		toolHasMedia := false
+		var appendPartTo func(GeminiPart, int, string, func(string), func(ResponsesInputPart))
+		appendPartTo = func(p GeminiPart, depth int, textRole string, addText func(string), addImage func(ResponsesInputPart)) {
+			switch {
+			case p.Thought:
+				return
+			case p.FunctionResponse != nil:
+				if len(p.FunctionResponse.Response) > 0 {
+					addText(serializeToolResponse(p.FunctionResponse.Response))
+				}
+				if depth < 4 {
+					for _, nested := range p.FunctionResponse.Parts {
+						appendPartTo(nested, depth+1, textRole, addText, addImage)
+					}
+				}
+			case p.InlineData != nil && isMimePrefix(p.InlineData.MimeType, "image/") && opts.Model.SupportsMedia("image"):
+				addImage(ResponsesInputPart{Type: "input_image", ImageURL: fmt.Sprintf("data:%s;base64,%s", p.InlineData.MimeType, p.InlineData.Data), Detail: "auto"})
+			case p.InlineData != nil:
+				addText(fmt.Sprintf("[Attached inline media (%s) — not supported by selected model or transport]", p.InlineData.MimeType))
+			case p.FileData != nil && strings.TrimSpace(p.FileData.FileURI) == "":
+				return
+			case p.FileData != nil && isMimePrefix(p.FileData.MimeType, "image/") && opts.Model.SupportsMedia("image") && strings.TrimSpace(p.FileData.FileURI) != "":
+				addImage(ResponsesInputPart{Type: "input_image", ImageURL: p.FileData.FileURI, Detail: "auto"})
+			case p.FileData != nil:
+				addText(fmt.Sprintf("[Attached file (%s) — not supported by selected model or transport]", p.FileData.MimeType))
+			case p.Text != "":
+				addText(p.Text)
+			}
+		}
+		addMainPart := func(p GeminiPart) {
+			appendPartTo(p, 0, role, func(text string) {
+				textParts = append(textParts, text)
+				multiParts = append(multiParts, ResponsesInputPart{Type: inputPartTypeForRole(role), Text: text})
+			}, func(part ResponsesInputPart) {
+				hasMedia = true
+				multiParts = append(multiParts, part)
+			})
+		}
+		addToolPart := func(p GeminiPart) {
+			appendPartTo(p, 1, "user", func(text string) {
+				toolTextParts = append(toolTextParts, text)
+				toolMultiParts = append(toolMultiParts, ResponsesInputPart{Type: "input_text", Text: text})
+			}, func(part ResponsesInputPart) {
+				toolHasMedia = true
+				toolMultiParts = append(toolMultiParts, part)
+			})
+		}
 
-		flushBufferedMessage := func() {
-			if hasMedia && len(multiParts) > 0 {
+		flushMsg := func(msgRole string, texts []string, parts []ResponsesInputPart, media bool) {
+			if media && len(parts) > 0 {
 				msg := ResponsesInputMessage{
-					Role:    role,
-					Content: multiParts,
+					Role:    msgRole,
+					Content: parts,
 				}
 				if opts.CodexBackend {
 					msg.Type = "message"
 				}
 				input = append(input, msg)
-			} else if len(textParts) > 0 {
-				msg := ResponsesInputMessage{Role: role}
+			} else if len(texts) > 0 {
+				msg := ResponsesInputMessage{Role: msgRole}
 				if opts.CodexBackend {
 					msg.Type = "message"
-					parts := make([]ResponsesInputPart, 0, len(textParts))
-					for _, t := range textParts {
-						parts = append(parts, ResponsesInputPart{Type: inputPartTypeForRole(role), Text: t})
+					codexParts := make([]ResponsesInputPart, 0, len(texts))
+					for _, t := range texts {
+						codexParts = append(codexParts, ResponsesInputPart{Type: inputPartTypeForRole(msgRole), Text: t})
 					}
-					msg.Content = parts
+					msg.Content = codexParts
 				} else {
-					msg.Content = strings.Join(textParts, "\n")
+					msg.Content = strings.Join(texts, "\n")
 				}
 				input = append(input, msg)
 			}
+		}
+		flushBufferedMessage := func() {
+			flushMsg(role, textParts, multiParts, hasMedia)
 			textParts = nil
 			multiParts = nil
 			hasMedia = false
@@ -372,45 +427,28 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 					CallID: cid,
 					Output: serializeToolResponse(p.FunctionResponse.Response),
 				})
-
-			case p.InlineData != nil && isMimePrefix(p.InlineData.MimeType, "image/"):
-				hasMedia = true
-				partType := "input_image"
-				multiParts = append(multiParts, ResponsesInputPart{
-					Type:     partType,
-					ImageURL: fmt.Sprintf("data:%s;base64,%s", p.InlineData.MimeType, p.InlineData.Data),
-					Detail:   "auto",
-				})
-
-			case p.InlineData != nil:
-				note := fmt.Sprintf("[Attached inline media (%s, %d base64 bytes) — not supported by OpenAI Responses transport]", p.InlineData.MimeType, len(p.InlineData.Data))
-				textParts = append(textParts, note)
-				multiParts = append(multiParts, ResponsesInputPart{Type: inputPartTypeForRole(role), Text: note})
-
-			case p.FileData != nil:
-				if isMimePrefix(p.FileData.MimeType, "image/") && strings.TrimSpace(p.FileData.FileURI) != "" {
-					hasMedia = true
-					multiParts = append(multiParts, ResponsesInputPart{
-						Type:     "input_image",
-						ImageURL: p.FileData.FileURI,
-						Detail:   "auto",
-					})
-				} else if strings.TrimSpace(p.FileData.FileURI) != "" {
-					note := fmt.Sprintf("[Attached file (%s): %s]", p.FileData.MimeType, p.FileData.FileURI)
-					textParts = append(textParts, note)
-					multiParts = append(multiParts, ResponsesInputPart{Type: inputPartTypeForRole(role), Text: note})
+				for _, nested := range p.FunctionResponse.Parts {
+					addToolPart(nested)
 				}
 
-			case p.Text != "":
-				textParts = append(textParts, p.Text)
-				multiParts = append(multiParts, ResponsesInputPart{Type: inputPartTypeForRole(role), Text: p.Text})
+			default:
+				addMainPart(p)
 			}
 		}
 
-		flushBufferedMessage()
+		if len(toolOutputs) == 0 || role != "user" {
+			flushBufferedMessage()
+		}
 		for _, to := range toolOutputs {
 			input = append(input, to)
 		}
+		if len(toolOutputs) > 0 && role == "user" {
+			toolTextParts = append(textParts, toolTextParts...)
+			toolMultiParts = append(multiParts, toolMultiParts...)
+			toolHasMedia = hasMedia || toolHasMedia
+			textParts, multiParts, hasMedia = nil, nil, false
+		}
+		flushMsg("user", toolTextParts, toolMultiParts, toolHasMedia)
 	}
 
 	input = sanitizeResponsesInput(input)
@@ -425,6 +463,12 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 		}
 		input = append(input, fallback)
 	}
+	if developerPrefix != "" && developerPrefix != out.Instructions {
+		prefix := ResponsesInputMessage{Type: "message", Role: "developer", Content: []ResponsesInputPart{
+			{Type: "input_text", Text: developerPrefix},
+		}}
+		input = append([]any{prefix}, input...)
+	}
 	out.Input = input
 
 	if !opts.Subscription && !opts.CodexBackend && req.GenerationConfig != nil {
@@ -432,7 +476,7 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 		out.TopP = req.GenerationConfig.TopP
 	}
 
-	if opts.Model.Reasoning && !strings.EqualFold(opts.Model.Thinking.Mode, "off") {
+	if opts.Model.Reasoning && !thinkingOff(opts.Model.Thinking.Mode) {
 		effort := strings.ToLower(strings.TrimSpace(opts.EffortOverride))
 		if effort == "" && req.GenerationConfig != nil && req.GenerationConfig.ThinkingConfig != nil {
 			effort = strings.ToLower(strings.TrimSpace(req.GenerationConfig.ThinkingConfig.ThinkingLevel))
@@ -612,19 +656,21 @@ func codexSupportedEfforts(configured []string) []string {
 // accepted by api.openai.com/v1/responses, rejecting max and ultra.
 func officialOpenAIResponsesEfforts(configured []string) []string {
 	return filterSupportedEfforts(configured, map[string]bool{
-		"minimal": true, "low": true, "medium": true, "high": true, "xhigh": true,
-	}, []string{"minimal", "low", "medium", "high", "xhigh"})
+		"none": true, "minimal": true, "low": true, "medium": true, "high": true, "xhigh": true,
+	}, []string{"none", "minimal", "low", "medium", "high", "xhigh"})
 }
 
 func responsesSupportedEfforts(configured []string) []string {
 	return filterSupportedEfforts(configured, map[string]bool{
-		"minimal": true, "low": true, "medium": true, "high": true,
+		"none": true, "minimal": true, "low": true, "medium": true, "high": true,
 		"xhigh": true, "max": true, "ultra": true,
-	}, []string{"minimal", "low", "medium", "high", "xhigh"})
+	}, []string{"none", "minimal", "low", "medium", "high", "xhigh"})
 }
 
 func mapResponsesEffort(effort string) string {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "none":
+		return "none"
 	case "minimal":
 		return "minimal"
 	case "low":

@@ -194,6 +194,9 @@ func (s *Server) registerRoutes() {
 
 	// Admin REST API (Host + Origin + Sec-Fetch-Site + method-protected)
 	s.mux.HandleFunc("/api/v1/overview", s.protectAdminAPI(requireMethod(http.MethodGet, s.handleOverview)))
+	s.mux.HandleFunc("/api/v1/presets", s.protectAdminAPI(requireMethod(http.MethodGet, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "presets": config.ProviderPresets()})
+	})))
 	s.mux.HandleFunc("/api/v1/update/check", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleUpdateCheck)))
 	s.mux.HandleFunc("/api/v1/config", s.protectAdminAPI(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -205,6 +208,8 @@ func (s *Server) registerRoutes() {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		}
 	}))
+	s.mux.HandleFunc("/api/v1/config/export", s.protectAdminAPI(requireMethod(http.MethodGet, s.handleExportConfig)))
+	s.mux.HandleFunc("/api/v1/config/import", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleImportConfig)))
 	s.mux.HandleFunc("/api/v1/reload", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleReloadConfig)))
 	s.mux.HandleFunc("/api/v1/providers/test", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleTestProvider)))
 	s.mux.HandleFunc("/api/v1/providers/test-tools", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleTestTools)))

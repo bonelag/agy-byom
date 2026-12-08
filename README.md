@@ -41,13 +41,15 @@ Section 6 of [Antigravity's Additional Terms](https://antigravity.google/terms/)
 
 ## Highlights
 
-- **Any provider protocol:** Anthropic Messages (`/v1/messages`, sliding prompt-cache breakpoints, adaptive thinking), OpenAI Chat Completions, and OpenAI Responses API.
+- **Any provider protocol:** Anthropic Messages (`/v1/messages`, sliding prompt-cache breakpoints, adaptive thinking, and an unsigned-thinking boundary separating official `api.anthropic.com` / Claude from compatible non-Claude backends), OpenAI Chat Completions (with opt-in `preserveReasoning` replay), OpenAI Responses API, and cacheable leading `developer` system-prompt prefix on GPT-6.2 Codex (`gpt-6.2-astra` / `gpt-6.2-sol`).
 - **Multi-account ChatGPT Subscription pool** (Free/Plus/Pro via Codex OAuth or `~/.codex/auth.json` import): Fill-First / Round-Robin rotation with a sticky cache window, automatic 429 cooldown, and live per-account quota bars with reset countdowns.
 - **Kiro subscription:** browser sign-in or `kiro-cli` / Kiro IDE session reuse, with live credit usage and reset timers in Studio.
 - **Orchestrator + Executor + `/swarm`:** mix BYOM with native models freely; a bounded server-side `ReplayCache` replaces Gemini's `thoughtSignature`, avoiding cross-model `INVALID_THOUGHT_SIGNATURE` 400 errors.
 - **Opt-in subagent routing & extended thinking efforts:** route 9 recognized subagent modes (`Research`, `Browser`, `Self`, `Swarm`, `Image generator`, `Run workflow`, `Teamwork`, `Boost`, `Find skills`) to tailored models/efforts with `BySubagent` stats in Studio, use `max`/`ultra` thinking efforts with provider-aware clamping, and list up to 979 catalog placeholder slots.
 - **5-tab BYOM Studio** (`Models`, `Usage`, `Connect`, `More`, `Advanced`) styled from Antigravity's own theme tokens — instant model toggles, per-provider stats, also in a browser at `/studio`.
-- **Local LLMs + MCP + update notifications:** auto-detect Ollama / LM Studio / vLLM / llama.cpp, real tool-call tests (`Test tools`), read-only telemetry (`byom_status`, `byom_stats`, `byom_routes`), and new-release alerts in Studio, MCP, and CLI.
+- **Local LLMs + read-only MCP + update notifications:** auto-detect Ollama / LM Studio / vLLM / llama.cpp, real tool-call tests (`Test tools`), strictly read-only MCP telemetry and paginated model discovery (`byom_status`, `byom_stats`, `byom_routes`, `byom_models`; no inference delegation), and new-release alerts in Studio, MCP, and CLI.
+- **Model context, compaction & costs:** configure per-model `systemPrompt`, `compactionEffort`, and per-million-token pricing (`inputPerM`, `outputPerM`, `cacheReadPerM`, `cacheCreatePerM`). Compaction stays on your selected primary model with `SkipCache: true` and model/routing effort overrides (preserving `"none"` on official OpenAI Responses, clamping `"none"` → `"low"` on Codex, and disabling thinking on Anthropic/Chat Completions). Context trimming is opt-in (`antigravity.enableContextTrim`, off by default) with automatic fallback to larger models on budget overflow. **Configured Estimated Cost** and **Reference API Equivalent** are separate telemetry estimates, not invoices.
+- **Redacted config transfer & unified presets:** export JSON or base64, then import with `merge` or `replace` across unified presets (`agy-byom presets --json`, including Workers AI non-mutating `{accountId}` templates). Credentials, URL query parameters, and local access-control flags are cleared in exports; existing secrets stay bound only to matching providers at the same origin.
 
 ## Screenshots
 
@@ -108,7 +110,7 @@ The gateway also checks for updates on its own: BYOM Studio shows a dismissible 
 ### Using BYOM Studio
 
 1. Open **BYOM Studio** → **Connect** and pick a source:
-   - **Add API provider:** choose a preset (OpenAI, OpenAI Responses, Anthropic, OpenRouter, DeepSeek, Groq, Together, Fireworks, Google AI Studio, Qwen, Z.ai/GLM, Kimi, Kiro, Ollama, LM Studio), enter Base URL + API key, then **Fetch models** and **Test** / **Test tools**.
+   - **Add API provider:** choose a preset (`agy-byom presets --json` lists them), enter Base URL + API key, then **Fetch models** and **Test** / **Test tools**. Workers AI also needs its account ID; presets without a default model require one to be added.
    - **Kiro subscription:** click **+ Sign in to Kiro** (Google, GitHub, AWS Builder ID, or IAM Identity Center), reuse an existing `kiro-cli` / Kiro IDE sign-in, or paste a `ksk_…` API key, then **Fetch models**. The card shows the account's plan and live credit use (`163.47 / 1,000 credits · 16.3% used`) with the next reset and **Refresh credits**; the same quota appears in `Usage`.
    - **Detect local:** scan localhost for running Ollama, LM Studio, vLLM, or llama.cpp servers.
    - **ChatGPT Sign-in:** **+ Add account** (or **Import `~/.codex`**) → **Fetch & add models**; add multiple accounts for automatic rotation.
@@ -119,15 +121,18 @@ Prefer a browser tab? The same page is served at `http://127.0.0.1:24180/studio`
 ### Using the CLI (non-interactive, `--json`)
 
 ```bash
+agy-byom presets --json                               # current provider preset keys
 agy-byom detect-local --add --sync --json            # find & add local runtimes
 agy-byom add-provider --preset openrouter --api-key-env OPENROUTER_API_KEY \
   --model anthropic/claude-sonnet-4.5 --sync --json  # secrets via env, not shell history
 agy-byom test-tools --provider openrouter --model anthropic/claude-sonnet-4.5 --json
 agy-byom chatgpt login && agy-byom chatgpt models --add --sync
 agy-byom doctor --json                               # health, sync state, live probes
+agy-byom export-config --format json --out config-export.json
+agy-byom import-config --file config-export.json --mode merge --sync
 ```
 
-Supported `--preset` values: `anthropic`, `openai`, `openai-responses`, `openrouter`, `deepseek`, `groq`, `together`, `fireworks`, `gemini`, `qwen`, `zai`, `kimi`, `kiro`, `ollama`, `lmstudio`, `chatgpt`.
+Run `agy-byom presets --json` for the full list. It includes Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Together, Fireworks, Gemini, Qwen/DashScope, Z.ai, Kimi, Kiro, Ollama, LM Studio, vLLM, llama.cpp, ChatGPT, NVIDIA, Mistral/Codestral, Cerebras, SambaNova, SiliconFlow, Novita, Hugging Face, xAI, MiniMax, OpenCode and Workers AI. Supply `--model` when a preset has no default, and `--account-id` for Workers AI.
 
 ## CLI commands
 
@@ -136,14 +141,16 @@ All commands take the `agy-byom` prefix:
 | Command | Purpose |
 |---|---|
 | `serve` | Run the loopback gateway (`127.0.0.1:24180`) |
-| `add-provider` / `detect-local [--add] [--sync]` | Add providers / scan local runtimes non-interactively |
+| `presets [--json]` | List available provider preset keys |
+| `add-provider` / `detect-local [--add] [--sync]` | Add providers / scan local runtimes non-interactively (`--account-id` for Workers AI) |
+| `export-config` / `import-config` | Export redacted JSON/base64; import with merge or replace |
 | `test-tools --provider <id>` | Verify function calling against Antigravity's tool format |
 | `chatgpt <login\|status\|models\|use\|logout>` | Manage ChatGPT OAuth accounts, pool rotation, and models |
 | `agy [--model ...]` | Isolated `agy` CLI session routed through the gateway |
 | `sync-antigravity [--remove] [--unlock-orchestrator]` | Apply or remove integration across App 2.0, IDE, and CLI |
 | `status` / `doctor [--json]` / `check-update` | Live status, upstream probes, and update check |
 | `install` / `uninstall [--purge]` / `install-plugin` | Manage the service, integrations, and Studio plugin |
-| `mcp` | Read-only stdio MCP server (`byom_status`, `byom_stats`, `byom_routes`) |
+| `mcp` | Strictly read-only stdio MCP server (`byom_status`, `byom_stats`, `byom_routes`, `byom_models`) |
 
 ## Optional BYOM Orchestrator support
 
@@ -199,11 +206,14 @@ For bug reports (GitHub, email, or via your AI agent), see [docs/BUG_REPORTING.m
 Thanks to everyone who contributed code, diagnostics, and bug reports:
 
 - [MinhBienK2](https://github.com/MinhBienK2) — opt-in Orchestrator/Executor support ([PR #1](https://github.com/minhdevtry/agy-byom/pull/1))
-- [Talya1412](https://github.com/Talya1412) — `antigravity.extraOrchestrators` ([PR #3](https://github.com/minhdevtry/agy-byom/pull/3)), extended `max`/`ultra` thinking efforts & 979-slot catalog support ([PR #13](https://github.com/minhdevtry/agy-byom/pull/13)), and opt-in per-subagent mode routing & Studio controls ([PR #14](https://github.com/minhdevtry/agy-byom/pull/14))
+- [Talya1412](https://github.com/Talya1412) — `antigravity.extraOrchestrators` ([PR #3](https://github.com/minhdevtry/agy-byom/pull/3)), extended `max`/`ultra` thinking efforts & 979-slot catalog support ([PR #13](https://github.com/minhdevtry/agy-byom/pull/13)), opt-in per-subagent mode routing & Studio controls ([PR #14](https://github.com/minhdevtry/agy-byom/pull/14)), and expanded presets, paginated discovery, redacted transfer, pricing/context controls, `byom_models`, & Windows hardening ([PR #18](https://github.com/minhdevtry/agy-byom/pull/18))
+- [lorianlee98-spec](https://github.com/lorianlee98-spec) — cacheable GPT-6.2 Codex `developer` system-prompt prefix ([PR #17](https://github.com/minhdevtry/agy-byom/pull/17))
 - [monkira99](https://github.com/monkira99) — Kiro subscription provider, sign-in, credits, and browser `/studio` ([PR #6](https://github.com/minhdevtry/agy-byom/pull/6))
 - [HuyVibeCode](https://github.com/HuyVibeCode) — CloudCode upstream catalog pinning diagnosis ([Issue #4](https://github.com/minhdevtry/agy-byom/issues/4))
 - [DoNguyenHoangNhan](https://github.com/DoNguyenHoangNhan) — native Gemini routing, Google AI Studio preset, and picker diagnostics ([Issue #5](https://github.com/minhdevtry/agy-byom/issues/5))
 - [Svarkovsky](https://github.com/Svarkovsky) — `voice-rap` gRPC TLS diagnostics and test matrix ([Issue #7](https://github.com/minhdevtry/agy-byom/issues/7))
+- [dangtai111325](https://github.com/dangtai111325) — DeepSeek Executor Anthropic Messages HTTP 400 diagnosis ([Issue #15](https://github.com/minhdevtry/agy-byom/issues/15))
+- [alcantaraw](https://github.com/alcantaraw) — opt-in OpenAI-compatible `reasoning_content` Preserve Thinking proposal ([Issue #16](https://github.com/minhdevtry/agy-byom/issues/16))
 
 ## Author, contact & license
 

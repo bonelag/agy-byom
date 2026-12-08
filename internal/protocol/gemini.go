@@ -135,6 +135,7 @@ type GeminiFunctionResponse struct {
 	ID       string         `json:"id,omitempty"`
 	Name     string         `json:"name"`
 	Response map[string]any `json:"response"`
+	Parts    []GeminiPart   `json:"parts,omitempty"`
 }
 
 type GeminiTool struct {

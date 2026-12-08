@@ -15,6 +15,7 @@ type ResolvedTarget struct {
 	Reason         string // "direct", "tier:flash", "background-guard", "multimodal-reroute", "default", "fallback"
 	EffortOverride string
 	SubagentMode   string
+	SkipCache      bool
 }
 
 type Plan struct {
@@ -85,7 +86,8 @@ func ResolveWithIndex(cfg config.Config, index *ModelIndex, requestedModel strin
 	var primary *ResolvedTarget
 
 	// 1. Background request guard (e.g., conversation title, /compact, /btw)
-	if cfg.Routing.BackgroundGuard && isBackgroundUtilityRequest(reqClean, sig) {
+	background := cfg.Routing.BackgroundGuard && isBackgroundUtilityRequest(reqClean, sig)
+	if background {
 		if target, ok := lookupTarget(catalog, cfg.Routing.BackgroundModel); ok {
 			t := target
 			t.Reason = "background-guard"
@@ -286,6 +288,29 @@ func ResolveWithIndex(cfg config.Config, index *ModelIndex, requestedModel strin
 		}
 	}
 
+	if sig.IsCompaction {
+		globalEffort := strings.TrimSpace(cfg.Routing.CompactionEffort)
+		if globalEffort == "" && cfg.Routing.BackgroundGuard {
+			globalEffort = strings.TrimSpace(cfg.Routing.BackgroundEffort)
+		}
+		if globalEffort == "" {
+			globalEffort = "minimal"
+		}
+		primary.EffortOverride = globalEffort
+		if modelEffort := strings.TrimSpace(primary.Model.CompactionEffort); modelEffort != "" {
+			primary.EffortOverride = modelEffort
+		}
+		for i := range fallbacks {
+			fallbacks[i].EffortOverride = globalEffort
+			if modelEffort := strings.TrimSpace(fallbacks[i].Model.CompactionEffort); modelEffort != "" {
+				fallbacks[i].EffortOverride = modelEffort
+			}
+		}
+	}
+	primary.SkipCache = sig.IsCompaction || background
+	for i := range fallbacks {
+		fallbacks[i].SkipCache = primary.SkipCache
+	}
 	return Plan{
 		Primary:   *primary,
 		Fallbacks: fallbacks,

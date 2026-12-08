@@ -20,6 +20,15 @@ import (
 	"agy-byom/internal/telemetry"
 )
 
+func TestKiroEffortNoneDisablesThinking(t *testing.T) {
+	target := router.ResolvedTarget{Model: config.ModelConfig{ID: "claude-test", Reasoning: true}, EffortOverride: "none"}
+	aReq := &protocol.AnthropicRequest{Thinking: &protocol.AnthropicThinking{Type: "adaptive"}, OutputConfig: &protocol.AnthropicOutputConfig{Effort: "high"}}
+	_, thinking, _, _, err := kiroRequestFor(target, aReq, "")
+	if err != nil || thinking {
+		t.Fatalf("thinking=%t err=%v", thinking, err)
+	}
+}
+
 func TestKiroEffortOffDisablesThinking(t *testing.T) {
 	target := router.ResolvedTarget{
 		Model:          config.ModelConfig{ID: "claude-test", Reasoning: true},

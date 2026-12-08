@@ -110,7 +110,7 @@ func GetIDESyncStatus(cfg config.Config) IDESyncStatus {
 	if _, err := os.Stat(path + ".agy-byom.bak"); err == nil {
 		st.BackupExists = true
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readFileRetry(path)
 	if err != nil {
 		// IDE installed but no settings.json yet: apply will create it.
 		return st
@@ -255,7 +255,7 @@ func applyIDESettings(cfg config.Config) (bool, error) {
 	base := EndpointBase(cfg)
 
 	doc := map[string]any{}
-	if raw, err := os.ReadFile(path); err == nil {
+	if raw, err := readFileRetry(path); err == nil {
 		parsed, perr := parseIDESettings(raw)
 		if perr != nil {
 			return false, fmt.Errorf("%s: %w (left untouched; fix JSON or set antigravity.ideSettingsPath)", path, perr)
@@ -330,7 +330,7 @@ func removeIDESettings(cfg config.Config) error {
 	if path == "" {
 		return nil
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readFileRetry(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil

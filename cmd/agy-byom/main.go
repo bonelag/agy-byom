@@ -55,6 +55,12 @@ func main() {
 		err = cmdServe(args)
 	case "add-provider":
 		err = cmdAddProvider(args)
+	case "presets":
+		err = cmdPresets(args)
+	case "export-config":
+		err = cmdExportConfig(args)
+	case "import-config":
+		err = cmdImportConfig(args)
 	case "detect-local":
 		err = cmdDetectLocal(args)
 	case "test-tools":
@@ -104,7 +110,10 @@ func printUsage() {
 
 Usage:
   agy-byom serve [--port 24180] [--config path]      Start loopback gateway (UI: BYOM Studio plugin)
-  agy-byom add-provider [flags]                      Add or update a provider & model (great for scripts/agents)
+  agy-byom add-provider [flags] [--account-id id]    Add or update a provider & model (great for scripts/agents)
+  agy-byom presets [--json]                          List provider preset keys
+  agy-byom export-config [--format json|base64] [--out path]  Export redacted configuration
+  agy-byom import-config (--file path|--data value) [--mode merge|replace]  Import configuration
   agy-byom detect-local [--add] [--sync] [--json]    Detect local Ollama / LM Studio / vLLM / llama.cpp runtimes
   agy-byom test-tools --provider <id> [--model id]   Verify tool-calling compatibility for a provider model
   agy-byom chatgpt <login|import-codex|status|models|pool|enable|disable|reset-cooldown|use|logout>  Manage ChatGPT accounts, pool & models
@@ -116,7 +125,8 @@ Usage:
   agy-byom install [--sync] [--unlock-orchestrator]             Install background service, refresh the Studio plugin & optionally enable Orchestrator mode
   agy-byom install-plugin [--source ./plugin]        Install BYOM Studio plugin (Sidecar UI, MCP, Rules, Skill)
   agy-byom uninstall [--keep-settings] [--purge]     Remove service (--purge also deletes vault, metrics & plugin)
-  agy-byom mcp                                       Run stdio MCP telemetry server for Antigravity
+  agy-byom mcp                                       Run read-only stdio MCP server for Antigravity
+    Tools: byom_status, byom_stats, byom_routes, byom_models
 `, version.Version)
 }
 
@@ -1172,8 +1182,29 @@ func installPluginFrom(src, dstDir string) error {
 		if _, err := os.Stat(filepath.Join("plugin", "plugin.json")); err == nil {
 			src = "plugin"
 		}
-	} else if _, err := os.Stat(filepath.Join(src, "plugin.json")); err != nil {
-		return fmt.Errorf("plugin.json not found in %s", src)
+	}
+	if src != "" {
+		if info, err := os.Stat(filepath.Join(src, "plugin.json")); err != nil || info.IsDir() {
+			return fmt.Errorf("plugin.json not found in %s", src)
+		}
+	}
+
+	// Check dstDir symlink before probing inside dstDir (such as staleHooks)
+	// so symlinked directories are never traversed or modified through.
+	if dstInfo, err := os.Lstat(dstDir); err == nil && dstInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to install plugin into symlink %s", dstDir)
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+
+	// Migration: plugin <= 1.0.0 shipped a SessionStart hooks.json whose
+	// injectSteps payload crashes the Antigravity IDE language server (2.5.x
+	// proto scrubber panic). Remove any stale copy so old installs are safe.
+	staleHooks := filepath.Join(dstDir, "hooks.json")
+	_, hookErr := os.Lstat(staleHooks)
+	hadHooks := hookErr == nil
+	if hookErr != nil && !os.IsNotExist(hookErr) {
+		return hookErr
 	}
 
 	if src == "" {
@@ -1195,14 +1226,13 @@ func installPluginFrom(src, dstDir string) error {
 			}
 		}
 	}
-	// Migration: plugin <= 1.0.0 shipped a SessionStart hooks.json whose
-	// injectSteps payload crashes the Antigravity IDE language server (2.5.x
-	// proto scrubber panic). Remove any stale copy so old installs are safe.
-	staleHooks := filepath.Join(dstDir, "hooks.json")
-	if _, err := os.Stat(staleHooks); err == nil {
-		if err := os.Remove(staleHooks); err == nil {
-			fmt.Println("✓ Removed legacy SessionStart hook (crashes Antigravity IDE LS 2.5.x); status now lives in the Studio UI + MCP tools")
-		}
+	if err := os.Remove(staleHooks); err == nil {
+		hadHooks = true
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if hadHooks {
+		fmt.Println("✓ Removed legacy SessionStart hook (crashes Antigravity IDE LS 2.5.x); status now lives in the Studio UI + MCP tools")
 	}
 	patchInstalledPluginBinaryPaths(dstDir)
 	return nil
@@ -1290,92 +1320,118 @@ func patchInstalledPluginBinaryPaths(dstDir string) {
 }
 
 func copyDir(src, dst string) error {
-	keep := make(map[string]bool)
-	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		if rel != "." {
-			keep[rel] = true
-		}
-		target := filepath.Join(dst, rel)
-		if d.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(target, data, 0o644)
-	})
-	if err != nil {
-		return err
-	}
-	pruneStalePluginFiles(dst, keep)
-	return nil
+	return syncPluginFiles(os.DirFS(src), dst)
 }
 
 // extractEmbeddedPlugin writes the plugin copy embedded in this binary
-// (internal/plugin/dist) to dstDir in-place, so release-binary users get the
-// full BYOM Studio plugin even when Antigravity holds open directory handles
-// on Windows.
+// (internal/plugin/dist) to dstDir, so release-binary users get the full
+// BYOM Studio plugin without cloning the repository.
 func extractEmbeddedPlugin(dstDir string) error {
-	keep := make(map[string]bool)
-	err := fs.WalkDir(byomplugin.Assets, "dist", func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel("dist", filepath.FromSlash(path))
-		if err != nil {
-			return err
-		}
-		if rel != "." {
-			keep[rel] = true
-		}
-		target := filepath.Join(dstDir, rel)
-		if d.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		data, err := byomplugin.Assets.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(target, data, 0o644)
-	})
+	assets, err := fs.Sub(byomplugin.Assets, "dist")
 	if err != nil {
 		return err
 	}
-	pruneStalePluginFiles(dstDir, keep)
-	return nil
+	if info, err := fs.Stat(assets, "plugin.json"); err != nil || info.IsDir() {
+		return errors.New("embedded plugin.json not found")
+	}
+	return syncPluginFiles(assets, dstDir)
 }
 
-func pruneStalePluginFiles(dstDir string, keep map[string]bool) {
-	var staleDirs []string
-	_ = filepath.WalkDir(dstDir, func(path string, d fs.DirEntry, err error) error {
+// syncPluginFiles leaves the existing directory in place: a running Windows
+// sidecar can hold it open, making RemoveAll destructive before it fails.
+func syncPluginFiles(source fs.FS, dstDir string) error {
+	type pluginFile struct {
+		name string
+		data []byte
+	}
+	expected := map[string]bool{}
+	var dirs []string
+	var files []pluginFile
+	if err := fs.WalkDir(source, ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
+			return err
+		}
+		if path == "hooks.json" {
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
 			return nil
+		}
+		expected[filepath.FromSlash(path)] = true
+		if entry.IsDir() {
+			dirs = append(dirs, path)
+			return nil
+		}
+		data, err := fs.ReadFile(source, path)
+		if err != nil {
+			return err
+		}
+		files = append(files, pluginFile{name: path, data: data})
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	// Do not follow pre-existing links from the destination into unrelated files.
+	for rel := range expected {
+		target := filepath.Join(dstDir, rel)
+		info, err := os.Lstat(target)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("plugin destination contains a symbolic link: %s", target)
+		}
+	}
+	for _, path := range dirs {
+		if err := os.MkdirAll(filepath.Join(dstDir, filepath.FromSlash(path)), 0o755); err != nil {
+			return err
+		}
+	}
+	for _, file := range files {
+		if err := os.WriteFile(filepath.Join(dstDir, filepath.FromSlash(file.name)), file.data, 0o644); err != nil {
+			return err
+		}
+	}
+
+	// Stale entries are removed only after all replacement files are written.
+	var staleFiles, staleDirs []string
+	if err := filepath.WalkDir(dstDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
 		rel, err := filepath.Rel(dstDir, path)
-		if err != nil || rel == "." {
-			return nil
+		if err != nil {
+			return err
 		}
-		if keep[rel] {
-			return nil
+		if !expected[rel] {
+			if entry.IsDir() {
+				staleDirs = append(staleDirs, path)
+			} else {
+				staleFiles = append(staleFiles, path)
+			}
 		}
-		if d.IsDir() {
-			staleDirs = append(staleDirs, path)
-			return nil
-		}
-		_ = os.Remove(path)
 		return nil
-	})
-	for i := len(staleDirs) - 1; i >= 0; i-- {
-		_ = os.Remove(staleDirs[i])
+	}); err != nil {
+		return err
 	}
+	for _, path := range staleFiles {
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
+	for i := len(staleDirs) - 1; i >= 0; i-- {
+		if err := os.Remove(staleDirs[i]); err != nil {
+			// Windows may still hold an otherwise empty stale directory open.
+			if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(32)) {
+				if entries, readErr := os.ReadDir(staleDirs[i]); readErr == nil && len(entries) == 0 {
+					continue
+				}
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func cmdMCP(args []string) error {

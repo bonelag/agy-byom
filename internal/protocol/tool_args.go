@@ -1,7 +1,9 @@
 package protocol
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -20,6 +22,8 @@ type ToolResponseContext struct {
 	// request's system/user text, normalized to '/' separators. Empty when
 	// the request never mentions one.
 	ArtifactDir string
+	// SessionScope is a hashed session ID or artifact directory, never the raw value.
+	SessionScope string
 }
 
 const artifactDirMarker = "Artifact Directory Path:"
@@ -47,16 +51,30 @@ func NewToolResponseContext(req *GeminiRequest) *ToolResponseContext {
 	if sys := req.EffectiveSystem(); sys != nil {
 		ctx.ArtifactDir = detectArtifactDir(sys.Parts)
 	}
+	scopeArtifactDir := ctx.ArtifactDir
 	if ctx.ArtifactDir == "" {
+		firstUser := true
 		for _, c := range req.Contents {
 			if normalizeRole(c.Role) != "user" {
 				continue
 			}
-			if dir := detectArtifactDir(c.Parts); dir != "" {
+			dir := detectArtifactDir(c.Parts)
+			if firstUser {
+				scopeArtifactDir = dir
+				firstUser = false
+			}
+			if dir != "" {
 				ctx.ArtifactDir = dir
 				break
 			}
 		}
+	}
+	if sid := strings.TrimSpace(req.SessionID); sid != "" {
+		h := sha256.Sum256([]byte(sid))
+		ctx.SessionScope = fmt.Sprintf("sid:%x", h)
+	} else if scopeArtifactDir != "" {
+		h := sha256.Sum256([]byte(scopeArtifactDir))
+		ctx.SessionScope = fmt.Sprintf("art:%x", h)
 	}
 	return ctx
 }

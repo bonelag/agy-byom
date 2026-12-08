@@ -102,7 +102,7 @@ func kiroContextHeadroom(model config.ModelConfig, approxInputTokens int) (int, 
 }
 
 func clampKiroEffortToBudgetLimit(effort string, thinking bool, limit int) (string, bool) {
-	if !thinking || strings.EqualFold(effort, "off") {
+	if !thinking || strings.EqualFold(effort, "off") || strings.EqualFold(effort, "none") {
 		return effort, thinking
 	}
 	usable := limit - kiroMinOutputReserve
@@ -131,7 +131,7 @@ func (p preparedKiroRequest) buildBody(profile string) ([]byte, error) {
 
 func resolveKiroThinkingAndEffort(target router.ResolvedTarget, aReq *protocol.AnthropicRequest, budgetLimit int, hasBudgetLimit bool) (thinking bool, names map[string]string, effort string) {
 	effort = strings.ToLower(strings.TrimSpace(target.EffortOverride))
-	if !strings.EqualFold(effort, "off") && !strings.EqualFold(effort, "minimal") &&
+	if !strings.EqualFold(effort, "off") && !strings.EqualFold(effort, "none") && !strings.EqualFold(effort, "minimal") &&
 		len(target.Model.Thinking.Efforts) > 0 && !strings.EqualFold(target.Model.Thinking.Mode, "enabled") &&
 		aReq.OutputConfig != nil && strings.TrimSpace(aReq.OutputConfig.Effort) != "" {
 		effort = strings.ToLower(strings.TrimSpace(aReq.OutputConfig.Effort))
@@ -158,8 +158,8 @@ func resolveKiroThinkingAndEffort(target router.ResolvedTarget, aReq *protocol.A
 	m := strings.ToLower(target.Model.ID)
 	claudeOrAuto := strings.Contains(m, "claude") || m == "auto"
 	thinkingDisabled := aReq.Thinking != nil && aReq.Thinking.Type == "disabled"
-	thinking = claudeOrAuto && target.Model.Reasoning && !strings.EqualFold(target.Model.Thinking.Mode, "off") &&
-		!thinkingDisabled && !strings.EqualFold(effort, "off") && !strings.EqualFold(effort, "minimal") &&
+	thinking = claudeOrAuto && target.Model.Reasoning && !strings.EqualFold(target.Model.Thinking.Mode, "off") && !strings.EqualFold(target.Model.Thinking.Mode, "none") &&
+		!thinkingDisabled && !strings.EqualFold(effort, "off") && !strings.EqualFold(effort, "none") && !strings.EqualFold(effort, "minimal") &&
 		(aReq.Thinking != nil || (effort != "" && effort != "low"))
 	if thinking && effort == "" {
 		effort = "medium"
@@ -186,7 +186,7 @@ func kiroRequestForWithLimit(target router.ResolvedTarget, aReq *protocol.Anthro
 // resolves Kiro thinking/effort/tool names so 403 token-refresh retries can
 // rebuild the Kiro wire body without re-translating.
 func prepareKiroRequest(target router.ResolvedTarget, gReq *protocol.GeminiRequest, isStream bool, approxInputTokens int) (preparedKiroRequest, error) {
-	if !target.Model.Reasoning || strings.EqualFold(target.Model.Thinking.Mode, "off") {
+	if !target.Model.Reasoning || strings.EqualFold(target.Model.Thinking.Mode, "off") || strings.EqualFold(target.Model.Thinking.Mode, "none") {
 		target.EffortOverride = ""
 	}
 	aReq, err := protocol.GeminiToAnthropic(gReq, protocol.TranslateOptions{
@@ -199,7 +199,7 @@ func prepareKiroRequest(target router.ResolvedTarget, gReq *protocol.GeminiReque
 	if err != nil {
 		return preparedKiroRequest{}, err
 	}
-	if !target.Model.Reasoning || strings.EqualFold(target.Model.Thinking.Mode, "off") {
+	if !target.Model.Reasoning || strings.EqualFold(target.Model.Thinking.Mode, "off") || strings.EqualFold(target.Model.Thinking.Mode, "none") {
 		return preparedKiroRequest{
 			aReq:    aReq,
 			modelID: target.Model.ID,

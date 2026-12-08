@@ -2,12 +2,163 @@ package telemetry
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
 )
+
+func estimateFromJSON(t *testing.T, v any) float64 {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal estimated cost: %v", err)
+	}
+	var obj struct {
+		EstimatedCost *float64 `json:"estimatedCostUsd"`
+	}
+	if err := json.Unmarshal(data, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if obj.EstimatedCost == nil {
+		t.Fatalf("missing estimatedCostUsd in %s", data)
+	}
+	return *obj.EstimatedCost
+}
+
+func setEventEstimate(t *testing.T, ev *RequestEvent, cost float64) {
+	t.Helper()
+	field := reflect.ValueOf(ev).Elem().FieldByName("EstimatedCostUSD")
+	if !field.IsValid() {
+		t.Fatal("RequestEvent has no estimated cost")
+	}
+	field.SetFloat(cost)
+}
+
+func TestEstimatedCostAggregationAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	s := NewStore(dir)
+	for _, item := range []struct {
+		provider, model, account string
+		cost                     float64
+		input, output, cache     int
+	}{
+		{"p1", "m1", "a", 0.125, 1000, 200, 500},
+		{"p1", "m1", "a", 0.375, 0, 0, 0},
+		{"p1", "m2", "b", 1, 0, 0, 0},
+		{"p2", "m3", "", 2, 0, 0, 0},
+	} {
+		ev := RequestEvent{ProviderID: item.provider, ModelID: item.model, ModelRef: item.provider + "/" + item.model, AccountID: item.account, StatusCode: 200, InputTokens: item.input, OutputTokens: item.output, CacheReadTokens: item.cache}
+		setEventEstimate(t, &ev, item.cost)
+		s.Record(ev)
+	}
+	s.Flush()
+	for _, store := range []*Store{s, NewStore(dir)} {
+		sum := store.Summary(10)
+		if got := estimateFromJSON(t, sum); got != 3.5 {
+			t.Fatalf("total estimated cost = %v", got)
+		}
+		if math.Abs(sum.Savings.TotalEquivUSD-0.0075) > 1e-12 {
+			t.Fatalf("reference equivalent changed: %v", sum.Savings.TotalEquivUSD)
+		}
+		models := map[string]float64{}
+		for _, v := range sum.ByModel {
+			models[v.ModelRef] = estimateFromJSON(t, v)
+		}
+		if models["p1/m1"] != 0.5 || models["p1/m2"] != 1 || models["p2/m3"] != 2 {
+			t.Fatalf("model costs = %#v", models)
+		}
+		providers := map[string]float64{}
+		for _, v := range sum.ByProvider {
+			providers[v.ProviderID] = estimateFromJSON(t, v)
+		}
+		if providers["p1"] != 1.5 || providers["p2"] != 2 {
+			t.Fatalf("provider costs = %#v", providers)
+		}
+		accounts := map[string]float64{}
+		for _, v := range sum.ByAccount {
+			accounts[v.AccountID] = estimateFromJSON(t, v)
+		}
+		if accounts["a"] != 0.5 || accounts["b"] != 1 {
+			t.Fatalf("account costs = %#v", accounts)
+		}
+		if len(sum.Hourly) != 1 || estimateFromJSON(t, sum.Hourly[0]) != 3.5 || len(sum.Daily) != 1 || estimateFromJSON(t, sum.Daily[0]) != 3.5 {
+			t.Fatalf("bucket costs lost: %#v %#v", sum.Hourly, sum.Daily)
+		}
+		if len(sum.RecentRequests) != 4 || estimateFromJSON(t, sum.RecentRequests[0]) != 2 {
+			t.Fatalf("recent event cost lost: %#v", sum.RecentRequests)
+		}
+	}
+}
+
+func TestEstimatedCostRejectsInvalidValues(t *testing.T) {
+	for _, value := range []float64{-1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		t.Run(fmt.Sprint(value), func(t *testing.T) {
+			dir := t.TempDir()
+			s := NewStore(dir)
+			ev := RequestEvent{ProviderID: "p", ModelID: "m", ModelRef: "p/m", AccountID: "a", StatusCode: 200}
+			setEventEstimate(t, &ev, value)
+			ch, unsub := s.Subscribe()
+			defer unsub()
+			s.Record(ev)
+			if got := estimateFromJSON(t, <-ch); got != 0 {
+				t.Fatalf("subscriber cost = %v", got)
+			}
+			s.Flush()
+			for _, current := range []*Store{s, NewStore(dir)} {
+				sum := current.Summary(1)
+				for _, item := range []any{sum, sum.ByModel[0], sum.ByProvider[0], sum.ByAccount[0], sum.Hourly[0], sum.Daily[0], sum.RecentRequests[0]} {
+					if got := estimateFromJSON(t, item); got != 0 {
+						t.Fatalf("invalid cost survived: %v", got)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestEstimatedCostSanitizesLoadedAndOverflowedValues(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	state := map[string]any{
+		"estimatedCostUsd": -5,
+		"byModel":          map[string]any{"p/m": map[string]any{"modelRef": "p/m", "providerId": "p", "estimatedCostUsd": -4}},
+		"byAccount":        map[string]any{"p::a": map[string]any{"providerId": "p", "accountId": "a", "estimatedCostUsd": -3}},
+		"hourly":           map[string]any{now.Format("2006-01-02T15"): map[string]any{"estimatedCostUsd": -2}},
+		"daily":            map[string]any{now.Format("2006-01-02"): map[string]any{"estimatedCostUsd": -1}},
+		"recent":           []any{map[string]any{"estimatedCostUsd": -6}},
+	}
+	data, _ := json.Marshal(state)
+	if err := os.WriteFile(filepath.Join(dir, "metrics.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := NewStore(dir)
+	sum := s.Summary(1)
+	for _, item := range []any{sum, sum.ByModel[0], sum.ByProvider[0], sum.ByAccount[0], sum.Hourly[0], sum.Daily[0], sum.RecentRequests[0]} {
+		if got := estimateFromJSON(t, item); got != 0 {
+			t.Fatalf("loaded invalid cost = %v", got)
+		}
+	}
+	s = NewStore("")
+	for range 2 {
+		ev := RequestEvent{ProviderID: "p", ModelID: "m", ModelRef: "p/m", AccountID: "a", StatusCode: 200}
+		setEventEstimate(t, &ev, math.MaxFloat64)
+		s.Record(ev)
+	}
+	ev2 := RequestEvent{ProviderID: "p", ModelID: "m2", ModelRef: "p/m2", AccountID: "a", StatusCode: 200}
+	setEventEstimate(t, &ev2, math.MaxFloat64)
+	s.Record(ev2)
+	sum = s.Summary(1)
+	for _, item := range []any{sum, sum.ByModel[0], sum.ByProvider[0], sum.ByAccount[0], sum.Hourly[0], sum.Daily[0]} {
+		if got := estimateFromJSON(t, item); got != math.MaxFloat64 {
+			t.Fatalf("overflowed cost = %v, want math.MaxFloat64 clamped", got)
+		}
+	}
+}
 
 func TestTelemetryAggregationAndPersistence(t *testing.T) {
 	dir := t.TempDir()

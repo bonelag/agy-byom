@@ -462,6 +462,10 @@ func TestDiscoverModelsDraftProbeAndSyncSave(t *testing.T) {
 func TestTestToolsAndDetectLocalAndResponsesProxy(t *testing.T) {
 	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/models" {
+			_, _ = io.WriteString(w, `{"data":[{"id":"isolated-test-model"}]}`)
+			return
+		}
 		if r.URL.Path == "/v1/responses" {
 			_, _ = io.WriteString(w, `{"id":"resp_1","status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"ping_check","arguments":"{\"message\":\"ok\"}"}],"usage":{"input_tokens":12,"output_tokens":6}}`)
 			return
@@ -496,6 +500,10 @@ func TestTestToolsAndDetectLocalAndResponsesProxy(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	previousRuntimes := defaultLocalRuntimes
+	defaultLocalRuntimes = []config.LocalRuntime{{ID: "test-runtime", Name: "Test", BaseURL: mockAPI.URL + "/v1", API: "openai-compatible"}}
+	t.Cleanup(func() { defaultLocalRuntimes = previousRuntimes })
+
 	// 1. Test tools probe on openai-responses provider
 	ttRes, err := http.Post(ts.URL+"/api/v1/providers/test-tools", "application/json", strings.NewReader(`{
 		"providerId":"openai-resp",
@@ -520,9 +528,18 @@ func TestTestToolsAndDetectLocalAndResponsesProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("detect-local: %v", err)
 	}
+	var detected struct {
+		Runtimes []struct {
+			Models []string `json:"models"`
+		} `json:"runtimes"`
+	}
+	if err := json.NewDecoder(dlRes.Body).Decode(&detected); err != nil {
+		dlRes.Body.Close()
+		t.Fatalf("decode detect-local: %v", err)
+	}
 	dlRes.Body.Close()
-	if dlRes.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 from detect-local, got %d", dlRes.StatusCode)
+	if dlRes.StatusCode != http.StatusOK || len(detected.Runtimes) != 1 || len(detected.Runtimes[0].Models) != 1 || detected.Runtimes[0].Models[0] != "isolated-test-model" {
+		t.Fatalf("expected isolated detected runtime, status=%d result=%+v", dlRes.StatusCode, detected)
 	}
 
 	// 3. Gemini unary proxy dispatches openai-responses cleanly

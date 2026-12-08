@@ -1,7 +1,11 @@
 package antigravity
 
 import (
+	"fmt"
+	"net"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -102,41 +106,62 @@ func setWindowsEnvStoreForTest(s windowsEnvStore) (restore func()) {
 	}
 }
 
-// installWindowsUserEnv sets the gateway routing env vars in HKCU\Environment
-// so launching Antigravity.exe directly (without a wrapper shortcut) routes
-// through the local BYOM gateway. Existing user GEMINI_API_KEY values are
-// preserved. Broadcasts WM_SETTINGCHANGE only when at least one value changed.
+// windowsEnvValue keeps an absent value distinct from an explicitly empty one.
+type windowsEnvValue struct {
+	value  string
+	exists bool
+}
+
+func readWindowsUserEnv(store windowsEnvStore) (map[string]windowsEnvValue, error) {
+	values := make(map[string]windowsEnvValue)
+	keys := append(append([]string{}, winEnvURLKeys...), "GEMINI_API_KEY", winEnvMarkerKey)
+	for _, key := range keys {
+		value, exists, err := store.Get(key)
+		if err != nil {
+			return nil, fmt.Errorf("read Windows user environment %s: %w", key, err)
+		}
+		values[key] = windowsEnvValue{value: value, exists: exists}
+	}
+	return values, nil
+}
+
+// installWindowsUserEnv preserves unrelated endpoints and user API keys. Only
+// URLs matching a valid previous ownership marker may follow a gateway move.
 func installWindowsUserEnv(baseURL string) (bool, error) {
 	store := activeWindowsEnvStore()
 	if store == nil {
 		return false, nil
 	}
+	values, err := readWindowsUserEnv(store)
+	if err != nil {
+		return false, err
+	}
+	marker := values[winEnvMarkerKey].value
 	changed := false
-	setIfDiff := func(k, want string) error {
-		cur, ok, err := store.Get(k)
-		if err != nil {
-			return err
-		}
-		if ok && cur == want {
+	setIfDiff := func(key, want string) error {
+		current := values[key]
+		if current.exists && current.value == want {
 			return nil
 		}
-		if err := store.Set(k, want); err != nil {
+		if err := store.Set(key, want); err != nil {
 			return err
 		}
 		changed = true
 		return nil
 	}
-
-	for _, k := range winEnvURLKeys {
-		if err := setIfDiff(k, baseURL); err != nil {
+	for _, key := range winEnvURLKeys {
+		current := values[key].value
+		if strings.TrimSpace(current) != "" && !isOwnedGatewayURL(current, marker) {
+			continue
+		}
+		if err := setIfDiff(key, baseURL); err != nil {
 			return changed, err
 		}
 	}
-	if cur, ok, err := store.Get("GEMINI_API_KEY"); err == nil && (!ok || strings.TrimSpace(cur) == "") {
-		if err := store.Set("GEMINI_API_KEY", winLocalAPIKey); err != nil {
+	if strings.TrimSpace(values["GEMINI_API_KEY"].value) == "" {
+		if err := setIfDiff("GEMINI_API_KEY", winLocalAPIKey); err != nil {
 			return changed, err
 		}
-		changed = true
 	}
 	if err := setIfDiff(winEnvMarkerKey, baseURL); err != nil {
 		return changed, err
@@ -147,42 +172,53 @@ func installWindowsUserEnv(baseURL string) (bool, error) {
 	return changed, nil
 }
 
-func isOwnedGatewayURL(val, marker string) bool {
-	val = strings.TrimSpace(val)
-	if val == "" {
+func isValidGatewayMarker(marker string) bool {
+	u, err := url.Parse(marker)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return false
 	}
-	if marker != "" && val == marker {
-		return true
+	if host := u.Hostname(); host != "localhost" {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return false
+		}
 	}
-	return strings.HasPrefix(val, "http://127.0.0.1:") || strings.HasPrefix(val, "http://[::1]:")
+	port, err := strconv.Atoi(u.Port())
+	return err == nil && port > 0 && port <= 65535
 }
 
-// removeWindowsUserEnv removes only the gateway env vars owned by agy-byom
-// from HKCU\Environment and broadcasts WM_SETTINGCHANGE when anything changes.
+func isOwnedGatewayURL(value, marker string) bool {
+	return isValidGatewayMarker(marker) && value == marker
+}
+
+// removeWindowsUserEnv only removes exact matches to a valid ownership marker;
+// a loopback URL by itself is not evidence that agy-byom owns a user setting.
 func removeWindowsUserEnv() (bool, error) {
 	store := activeWindowsEnvStore()
 	if store == nil {
 		return false, nil
 	}
-	marker, _, _ := store.Get(winEnvMarkerKey)
+	values, err := readWindowsUserEnv(store)
+	if err != nil {
+		return false, err
+	}
+	marker := values[winEnvMarkerKey].value
 	changed := false
-
-	for _, k := range winEnvURLKeys {
-		if cur, ok, err := store.Get(k); err == nil && ok && isOwnedGatewayURL(cur, marker) {
-			if err := store.Delete(k); err != nil {
+	for _, key := range winEnvURLKeys {
+		if isOwnedGatewayURL(values[key].value, marker) {
+			if err := store.Delete(key); err != nil {
 				return changed, err
 			}
 			changed = true
 		}
 	}
-	if cur, ok, err := store.Get("GEMINI_API_KEY"); err == nil && ok && cur == winLocalAPIKey {
+	if isValidGatewayMarker(marker) && values["GEMINI_API_KEY"].value == winLocalAPIKey {
 		if err := store.Delete("GEMINI_API_KEY"); err != nil {
 			return changed, err
 		}
 		changed = true
 	}
-	if _, ok, err := store.Get(winEnvMarkerKey); err == nil && ok {
+	if values[winEnvMarkerKey].exists {
 		if err := store.Delete(winEnvMarkerKey); err != nil {
 			return changed, err
 		}

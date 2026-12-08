@@ -9,6 +9,110 @@ import (
 	"agy-byom/internal/config"
 )
 
+func TestGeminiToAnthropicNestedToolResultMedia(t *testing.T) {
+	const imageData = "ZmFrZS1pbWFnZQ=="
+	const videoData = "ZmFrZS12aWRlbw=="
+	req := &GeminiRequest{Contents: []GeminiContent{
+		{Role: "user", Parts: []GeminiPart{{Text: "inspect"}}},
+		{Role: "model", Parts: []GeminiPart{{FunctionCall: &GeminiFunctionCall{ID: "c1", Name: "inspect", Args: map[string]any{"path": "file"}}}}},
+		{Role: "user", Parts: []GeminiPart{{FunctionResponse: &GeminiFunctionResponse{ID: "c1", Name: "inspect", Response: map[string]any{"output": "base result"}, Parts: []GeminiPart{
+			{Text: "nested text"},
+			{InlineData: &GeminiInlineData{MimeType: "image/png", Data: imageData}},
+			{InlineData: &GeminiInlineData{MimeType: "video/mp4", Data: videoData}},
+			{FunctionResponse: &GeminiFunctionResponse{Name: "inner", Parts: []GeminiPart{{Text: "deeper text"}}}},
+		}}}}},
+	}}
+	for _, tc := range []struct {
+		name      string
+		inputs    []string
+		wantImage bool
+	}{
+		{"text-only", []string{"text"}, false},
+		{"image-capable", []string{"text", "image"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := GeminiToAnthropic(req, TranslateOptions{Model: config.ModelConfig{ID: "m", SupportsTools: true, Inputs: tc.inputs}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			last := out.Messages[len(out.Messages)-1]
+			if len(last.Content) == 0 || last.Content[0].Type != "tool_result" {
+				t.Fatalf("tool result not preserved: %+v", last.Content)
+			}
+			blocks, ok := last.Content[0].Content.([]AnthropicContentBlock)
+			if !ok {
+				t.Fatalf("nested content is not structured blocks: %#v", last.Content[0].Content)
+			}
+			var texts []string
+			foundImage := false
+			for _, b := range blocks {
+				if b.Type == "text" {
+					texts = append(texts, b.Text)
+				}
+				if b.Type == "image" && b.Source != nil && b.Source.Data == imageData {
+					foundImage = true
+				}
+			}
+			joined := strings.Join(texts, "\n")
+			for _, want := range []string{"base result", "nested text", "deeper text", "video/mp4"} {
+				if !strings.Contains(joined, want) {
+					t.Errorf("missing %q: %q", want, joined)
+				}
+			}
+			if foundImage != tc.wantImage || strings.Contains(joined, imageData) || strings.Contains(joined, videoData) {
+				t.Errorf("invalid media handling: image=%v, text=%q", foundImage, joined)
+			}
+		})
+	}
+}
+
+func TestModelSystemPromptFollowsIDEInstruction(t *testing.T) {
+	model := config.ModelConfig{ID: "m", SystemPrompt: "Model-specific instruction"}
+	req := &GeminiRequest{SystemInstruction: &GeminiContent{Parts: []GeminiPart{{Text: "IDE instruction"}}}, Contents: []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "hello"}}}}}
+	anthropic, err := GeminiToAnthropic(req, TranslateOptions{Model: model, PromptCache: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(anthropic.System) != 2 || anthropic.System[0].Text != "IDE instruction" || anthropic.System[1].Text != model.SystemPrompt || anthropic.System[0].CacheControl != nil || anthropic.System[1].CacheControl == nil {
+		t.Errorf("anthropic system order/cache invalid: %+v", anthropic.System)
+	}
+	chat, err := GeminiToOpenAI(req, TranslateOptions{Model: model})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chat.Messages) == 0 || chat.Messages[0].Role != "system" || chat.Messages[0].Content != "IDE instruction\n\nModel-specific instruction" {
+		t.Errorf("chat system order invalid: %+v", chat.Messages)
+	}
+	for _, tc := range []struct {
+		name                string
+		subscription, codex bool
+	}{{"standard", false, false}, {"subscription", true, false}, {"codex", false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := GeminiToResponses(req, ResponsesOptions{TranslateOptions: TranslateOptions{Model: model}, Subscription: tc.subscription, CodexBackend: tc.codex})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "IDE instruction\n\nModel-specific instruction"
+			if tc.subscription {
+				msg, ok := out.Input[0].(ResponsesInputMessage)
+				if !ok || msg.Role != "developer" || msg.Content != want {
+					t.Errorf("developer instruction invalid: %+v", out.Input[0])
+				}
+			} else if out.Instructions != want {
+				t.Errorf("instructions = %q", out.Instructions)
+			}
+		})
+	}
+	withoutIDE := &GeminiRequest{Contents: req.Contents}
+	codex, err := GeminiToResponses(withoutIDE, ResponsesOptions{TranslateOptions: TranslateOptions{Model: model}, CodexBackend: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if codex.Instructions != model.SystemPrompt {
+		t.Errorf("codex model prompt missing: %q", codex.Instructions)
+	}
+}
+
 func TestGeminiToAnthropicRequestTranslation(t *testing.T) {
 	model := config.ModelConfig{
 		ID:            "MiniMax-M3.1-Flash",
@@ -516,6 +620,33 @@ func TestGeminiToAnthropicDegradesInlineVideoToTextNote(t *testing.T) {
 	}
 }
 
+func TestGeminiToAnthropicGatesImageInputs(t *testing.T) {
+	req := &GeminiRequest{
+		Contents: []GeminiContent{{
+			Role: "user",
+			Parts: []GeminiPart{
+				{InlineData: &GeminiInlineData{MimeType: "image/png", Data: "AAAA"}},
+				{FileData: &GeminiFileData{MimeType: "image/png", FileURI: "https://example.com/a.png"}},
+				{FileData: &GeminiFileData{MimeType: "image/png", FileURI: "   "}},
+			},
+		}},
+	}
+	out, err := GeminiToAnthropic(req, TranslateOptions{
+		Model: config.ModelConfig{ID: "text-only", Inputs: []string{"text"}, MaxTokens: 4096},
+	})
+	if err != nil {
+		t.Fatalf("GeminiToAnthropic: %v", err)
+	}
+	if len(out.Messages) != 1 || len(out.Messages[0].Content) != 2 {
+		t.Fatalf("expected 2 degraded text notes (ignoring empty FileURI), got %+v", out.Messages)
+	}
+	for _, blk := range out.Messages[0].Content {
+		if blk.Type != "text" || !strings.Contains(blk.Text, "image/png") {
+			t.Fatalf("expected degraded image note, got %+v", blk)
+		}
+	}
+}
+
 func TestStreamAnthropicToGeminiEmptyOrCorruptFails(t *testing.T) {
 	cases := []struct {
 		name string
@@ -831,6 +962,180 @@ func TestAnthropicOffEffortParityAcrossSources(t *testing.T) {
 					t.Fatalf("MaxTokens = %d, want 512", out.MaxTokens)
 				}
 			})
+		}
+	}
+}
+
+func TestAnthropicUnsignedThinkingBoundaryAndBackfill(t *testing.T) {
+	deepSeekModel := config.ModelConfig{
+		ID: "deepseek-v4.1-flash", Reasoning: true, MaxTokens: 16384, DefaultMaxOut: 8192,
+		Thinking: config.ThinkingConfig{Mode: "anthropic-adaptive", DefaultLevel: "high"},
+	}
+	claudeModel := config.ModelConfig{
+		ID: "claude-sonnet-4-5", Reasoning: true, MaxTokens: 16384, DefaultMaxOut: 8192,
+		Thinking: config.ThinkingConfig{Mode: "anthropic-adaptive", DefaultLevel: "high"},
+	}
+	toolDecl := []GeminiTool{{FunctionDeclarations: []GeminiFunctionDeclaration{{Name: "read_file", Parameters: map[string]any{"type": "object"}}}}}
+
+	t.Run("non-Claude forwards unsigned thinking with signature omitted", func(t *testing.T) {
+		req := &GeminiRequest{
+			Tools: toolDecl,
+			Contents: []GeminiContent{
+				{Role: "user", Parts: []GeminiPart{{Text: "inspect"}}},
+				{Role: "model", Parts: []GeminiPart{
+					{Text: "check main.go first", Thought: true},
+					{FunctionCall: &GeminiFunctionCall{ID: "call_1", Name: "read_file", Args: map[string]any{}}},
+				}},
+				{Role: "user", Parts: []GeminiPart{{FunctionResponse: &GeminiFunctionResponse{ID: "call_1", Name: "read_file", Response: map[string]any{"ok": true}}}}},
+			},
+		}
+		out, err := GeminiToAnthropic(req, TranslateOptions{Model: deepSeekModel, OfficialAnthropic: false})
+		if err != nil {
+			t.Fatalf("GeminiToAnthropic: %v", err)
+		}
+		raw, _ := json.Marshal(out)
+		if strings.Contains(string(raw), `"signature"`) {
+			t.Fatalf("expected signature key omitted for unsigned thinking: %s", raw)
+		}
+		assistant := out.Messages[1]
+		if len(assistant.Content) != 2 || assistant.Content[0].Type != "thinking" || assistant.Content[0].Thinking != "check main.go first" || assistant.Content[1].Type != "tool_use" {
+			t.Fatalf("unexpected assistant blocks: %+v", assistant.Content)
+		}
+	})
+
+	t.Run("non-Claude backfills placeholder thinking on unsigned tool_use turn when thinking active", func(t *testing.T) {
+		req := &GeminiRequest{
+			Tools: toolDecl,
+			Contents: []GeminiContent{
+				{Role: "user", Parts: []GeminiPart{{Text: "handoff"}}},
+				{Role: "model", Parts: []GeminiPart{{FunctionCall: &GeminiFunctionCall{ID: "call_2", Name: "read_file", Args: map[string]any{}}}}},
+				{Role: "user", Parts: []GeminiPart{{FunctionResponse: &GeminiFunctionResponse{ID: "call_2", Name: "read_file", Response: map[string]any{"ok": true}}}}},
+			},
+		}
+		out, err := GeminiToAnthropic(req, TranslateOptions{Model: deepSeekModel, OfficialAnthropic: false})
+		if err != nil {
+			t.Fatalf("GeminiToAnthropic: %v", err)
+		}
+		assistant := out.Messages[1]
+		if len(assistant.Content) < 2 || assistant.Content[0].Type != "thinking" || strings.TrimSpace(assistant.Content[0].Thinking) == "" {
+			t.Fatalf("expected non-empty backfilled thinking block first, got: %+v", assistant.Content)
+		}
+		// When thinking is disabled via effort override, no backfill should happen.
+		disabledOut, err := GeminiToAnthropic(req, TranslateOptions{Model: deepSeekModel, OfficialAnthropic: false, EffortOverride: "off"})
+		if err != nil {
+			t.Fatalf("GeminiToAnthropic(off): %v", err)
+		}
+		if len(disabledOut.Messages[1].Content) != 1 || disabledOut.Messages[1].Content[0].Type != "tool_use" {
+			t.Fatalf("did not expect backfill when thinking disabled: %+v", disabledOut.Messages[1].Content)
+		}
+	})
+
+	t.Run("consecutive merged assistant turns keep thinking blocks first", func(t *testing.T) {
+		req := &GeminiRequest{
+			Tools: toolDecl,
+			Contents: []GeminiContent{
+				{Role: "user", Parts: []GeminiPart{{Text: "step"}}},
+				{Role: "model", Parts: []GeminiPart{{Text: "preface"}}},
+				{Role: "model", Parts: []GeminiPart{
+					{Text: "deep thought", Thought: true},
+					{FunctionCall: &GeminiFunctionCall{ID: "call_3", Name: "read_file", Args: map[string]any{}}},
+				}},
+				{Role: "user", Parts: []GeminiPart{{FunctionResponse: &GeminiFunctionResponse{ID: "call_3", Name: "read_file", Response: map[string]any{"ok": true}}}}},
+			},
+		}
+		out, err := GeminiToAnthropic(req, TranslateOptions{Model: deepSeekModel, OfficialAnthropic: false})
+		if err != nil {
+			t.Fatalf("GeminiToAnthropic: %v", err)
+		}
+		assistant := out.Messages[1]
+		if len(assistant.Content) != 3 || assistant.Content[0].Type != "thinking" || assistant.Content[1].Type != "text" || assistant.Content[2].Type != "tool_use" {
+			t.Fatalf("expected [thinking text tool_use], got: %+v", assistant.Content)
+		}
+	})
+
+	t.Run("official Anthropic and Claude proxies drop unsigned thinking and never backfill", func(t *testing.T) {
+		req := &GeminiRequest{
+			Tools: toolDecl,
+			Contents: []GeminiContent{
+				{Role: "user", Parts: []GeminiPart{{Text: "run"}}},
+				{Role: "model", Parts: []GeminiPart{
+					{Text: "unsigned thought", Thought: true},
+					{FunctionCall: &GeminiFunctionCall{ID: "call_4", Name: "read_file", Args: map[string]any{}}},
+				}},
+				{Role: "user", Parts: []GeminiPart{{FunctionResponse: &GeminiFunctionResponse{ID: "call_4", Name: "read_file", Response: map[string]any{"ok": true}}}}},
+			},
+		}
+		for _, tc := range []struct {
+			name string
+			opts TranslateOptions
+		}{
+			{"official endpoint", TranslateOptions{Model: deepSeekModel, OfficialAnthropic: true}},
+			{"claude behind proxy", TranslateOptions{Model: claudeModel, OfficialAnthropic: false}},
+		} {
+			out, err := GeminiToAnthropic(req, tc.opts)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			assistant := out.Messages[1]
+			if len(assistant.Content) != 1 || assistant.Content[0].Type != "tool_use" {
+				t.Fatalf("%s: expected only tool_use (no unsigned thinking), got %+v", tc.name, assistant.Content)
+			}
+		}
+	})
+}
+
+func TestStreamAnthropicToGeminiBlockStartSignatureAndStopCleanup(t *testing.T) {
+	cache := NewReplayCache(0, 0, 0)
+	sse := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_sig","usage":{"input_tokens":5}}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":"sig-start-"}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 1"}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"end"}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":0}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 2"}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":0}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+	var chunks []*GeminiResponse
+	_, err := StreamAnthropicToGemini(strings.NewReader(sse), "test/model", func(c *GeminiResponse) error {
+		chunks = append(chunks, c)
+		return nil
+	}, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cache.lookupThinking("step 1"); got != "sig-start-end" {
+		t.Fatalf("cached signature = %q, want %q", got, "sig-start-end")
+	}
+	for _, chunk := range chunks {
+		for _, cand := range chunk.Candidates {
+			if cand.Content == nil {
+				continue
+			}
+			for _, p := range cand.Content.Parts {
+				if p.Thought && p.ThoughtSignature != "" {
+					t.Fatalf("must not emit synthetic ThoughtSignature on Gemini wire: %+v", p)
+				}
+			}
 		}
 	}
 }

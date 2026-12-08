@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -261,6 +262,145 @@ func TestInstallPluginFallsBackToEmbeddedOutsideRepo(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dst, "hooks.json")); !os.IsNotExist(err) {
 		t.Fatalf("legacy hooks.json survived reinstall: %v", err)
+	}
+}
+
+// A reinstall must update the files without deleting the Studio directory,
+// which may be the working directory of the running sidecar on Windows.
+func TestInstallPluginReinstallKeepsOpenStudioDirectory(t *testing.T) {
+	for _, source := range []string{"embedded", "explicit"} {
+		t.Run(source, func(t *testing.T) {
+			home := cliEnv(t)
+			dst := filepath.Join(home, "installed-plugin")
+			src := ""
+			if source == "explicit" {
+				src = filepath.Join(home, "source-plugin")
+				if err := extractEmbeddedPlugin(src); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exe := filepath.Join(home, "bin", "agy-byom.exe")
+			if err := os.MkdirAll(filepath.Dir(exe), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(exe, []byte("test executable"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			withExecutable(t, exe, func() {
+				if err := installPluginFrom(src, dst); err != nil {
+					t.Fatalf("initial installation: %v", err)
+				}
+				for _, stale := range []string{"hooks.json", "stale/old.txt"} {
+					path := filepath.Join(dst, filepath.FromSlash(stale))
+					if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(dst, "plugin.json"), []byte("old plugin"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				studio := filepath.Join(dst, "sidecars", "byom_studio")
+				oldWd, err := os.Getwd()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chdir(studio); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = os.Chdir(oldWd) }()
+				if err := installPluginFrom(src, dst); err != nil {
+					t.Fatalf("reinstall while Studio directory is in use: %v", err)
+				}
+				cwdInfo, err := os.Stat(".")
+				if err != nil {
+					t.Fatal(err)
+				}
+				studioInfo, err := os.Stat(studio)
+				if err != nil || !os.SameFile(cwdInfo, studioInfo) {
+					t.Fatalf("the running Studio directory was replaced: %v", err)
+				}
+				for _, rel := range []string{"plugin.json", "rules/AGENTS.md", "sidecars/byom_studio/main.mjs", "sidecars/byom_studio/sidecar.json", "sidecars/byom_studio/ui.html", "skills/agy-byom/SKILL.md"} {
+					want, err := byomplugin.Assets.ReadFile("dist/" + rel)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got, err := os.ReadFile(filepath.Join(dst, filepath.FromSlash(rel)))
+					if err != nil || string(got) != string(want) {
+						t.Errorf("installed %s differs from source: %v", rel, err)
+					}
+				}
+				raw, err := os.ReadFile(filepath.Join(dst, "mcp_config.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var doc struct {
+					Servers map[string]struct {
+						Command string `json:"command"`
+					} `json:"mcpServers"`
+				}
+				if err := json.Unmarshal(raw, &doc); err != nil || doc.Servers["agy-byom-telemetry"].Command != exe {
+					t.Errorf("MCP command not patched: %v, %+v", err, doc)
+				}
+				for _, stale := range []string{"hooks.json", "stale/old.txt", "stale"} {
+					if _, err := os.Stat(filepath.Join(dst, filepath.FromSlash(stale))); !os.IsNotExist(err) {
+						t.Errorf("stale entry %s remains: %v", stale, err)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestInstallPluginWriteFailurePreservesExistingFiles(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows read-only files reproduce the installer access failure")
+	}
+	home := cliEnv(t)
+	dst := filepath.Join(home, "installed-plugin")
+	if err := extractEmbeddedPlugin(dst); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dst, "a-working-file.txt")
+	if err := os.WriteFile(marker, []byte("keep me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	blocked := filepath.Join(dst, "sidecars", "byom_studio", "ui.html")
+	if err := os.Chmod(blocked, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(blocked, 0o644) }()
+	if err := installPluginFrom("", dst); err == nil {
+		t.Fatal("reinstall must report the read-only target")
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil || string(got) != "keep me" {
+		t.Fatalf("reinstall deleted a working file after a write failure: %q, %v", got, err)
+	}
+}
+
+func TestInstallPluginFromRejectsSymlinkTargetBeforeReadingInside(t *testing.T) {
+	home := cliEnv(t)
+	realTarget := filepath.Join(home, "real-target")
+	if err := os.MkdirAll(realTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hooksFile := filepath.Join(realTarget, "hooks.json")
+	if err := os.WriteFile(hooksFile, []byte(`{"keep":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symlinkDst := filepath.Join(home, "symlink-plugin")
+	if err := os.Symlink(realTarget, symlinkDst); err != nil {
+		t.Skipf("symlink creation unsupported: %v", err)
+	}
+	err := installPluginFrom("", symlinkDst)
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("installPluginFrom through symlink = %v, want symlink error", err)
+	}
+	if _, statErr := os.Stat(hooksFile); statErr != nil {
+		t.Fatalf("hooks.json inside symlink target was modified: %v", statErr)
 	}
 }
 

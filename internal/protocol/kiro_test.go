@@ -41,6 +41,48 @@ func kiroFrameBytes(t *testing.T, eventType string, payload any) []byte {
 
 func kiroTestNames() map[string]string { return map[string]string{"mangled_ab12": "real.name"} }
 
+func TestBuildKiroRequestLiftsNestedToolImages(t *testing.T) {
+	const imageData = "ZmFrZS1pbWFnZQ=="
+	blocks := []AnthropicContentBlock{
+		{Type: "text", Text: "result text"},
+		{Type: "image", Source: &AnthropicMediaSource{Type: "base64", MediaType: "image/png", Data: imageData}},
+		{Type: "image", Source: &AnthropicMediaSource{Type: "base64", MediaType: "image/png", Data: "invalid@base64!"}},
+	}
+	rawBlocks, _ := json.Marshal(blocks)
+	var generic []any
+	if err := json.Unmarshal(rawBlocks, &generic); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]any{"typed": blocks, "generic": generic} {
+		t.Run(name, func(t *testing.T) {
+			req := &AnthropicRequest{Messages: []AnthropicMessage{
+				{Role: "user", Content: []AnthropicContentBlock{{Type: "text", Text: "inspect"}}},
+				{Role: "assistant", Content: []AnthropicContentBlock{{Type: "tool_use", ID: "call-1", Name: "inspect", Input: map[string]any{"x": 1}}}},
+				{Role: "user", Content: []AnthropicContentBlock{{Type: "tool_result", ToolUseID: "call-1", Content: content}}},
+			}}
+			raw, err := BuildKiroRequest(req, "m", "", false, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body kiroRequestBody
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Fatal(err)
+			}
+			user := body.ConversationState.CurrentMessage.UserInputMessage
+			if user == nil || len(user.Images) != 1 || user.Images[0].Source.Bytes != imageData {
+				t.Fatalf("valid tool image not lifted or invalid image retained: %+v", user)
+			}
+			if user.Context == nil || len(user.Context.ToolResults) != 1 || len(user.Context.ToolResults[0].Content) == 0 {
+				t.Fatalf("tool result missing: %+v", user.Context)
+			}
+			text := user.Context.ToolResults[0].Content[0].Text
+			if !strings.Contains(text, "result text") || !strings.Contains(text, "[Attached image omitted]") || strings.Contains(text, imageData) || strings.Contains(text, "invalid@base64!") {
+				t.Fatalf("tool result text contains encoded media or loses text/placeholder: %q", text)
+			}
+		})
+	}
+}
+
 func TestBuildKiroRequestConversation(t *testing.T) {
 	req := &AnthropicRequest{
 		System: []AnthropicTextBlock{{Type: "text", Text: "You are terse."}},

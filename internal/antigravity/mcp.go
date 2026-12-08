@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"strings"
@@ -34,7 +35,6 @@ type rpcError struct {
 // agy-byom telemetry and routing tools to Antigravity agents.
 func RunMCPServer(gatewayBaseURL string) error {
 	gatewayBaseURL = strings.TrimRight(gatewayBaseURL, "/")
-	go ensureGatewayRunning(gatewayBaseURL)
 	client := &http.Client{Timeout: 4 * time.Second}
 
 	scanner := bufio.NewScanner(os.Stdin)
@@ -91,15 +91,27 @@ func RunMCPServer(gatewayBaseURL string) error {
 						"description": "Inspect tier mapping (flash/pro), subagent mode routes, background guard, multimodal auto-routing, and fallback order.",
 						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 					},
+					{
+						"name":        "byom_models",
+						"description": "List configured models with optional filters and pagination.",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
+							"provider":   map[string]any{"type": "string"},
+							"capability": map[string]any{"type": "string", "enum": []string{"image", "video", "tools", "reasoning"}},
+							"query":      map[string]any{"type": "string"},
+							"offset":     map[string]any{"type": "integer", "minimum": 0},
+							"limit":      map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
+						}},
+					},
 				},
 			}
 
 		case "tools/call":
 			var params struct {
-				Name string `json:"name"`
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
 			}
 			_ = json.Unmarshal(req.Params, &params)
-			text, isErr := handleMCPTool(client, gatewayBaseURL, params.Name)
+			text, isErr := handleMCPToolWithArgs(client, gatewayBaseURL, params.Name, params.Arguments)
 			resp.Result = map[string]any{
 				"content": []map[string]any{{
 					"type": "text",
@@ -123,6 +135,10 @@ func RunMCPServer(gatewayBaseURL string) error {
 }
 
 func handleMCPTool(client *http.Client, baseURL, name string) (string, bool) {
+	return handleMCPToolWithArgs(client, baseURL, name, nil)
+}
+
+func handleMCPToolWithArgs(client *http.Client, baseURL, name string, args map[string]any) (string, bool) {
 	endpoint := baseURL + "/api/v1/overview"
 	res, err := client.Get(endpoint)
 	if err != nil {
@@ -133,7 +149,7 @@ func handleMCPTool(client *http.Client, baseURL, name string) (string, bool) {
 	if err != nil {
 		return "failed to read gateway response: " + err.Error(), true
 	}
-	if res.StatusCode >= 400 {
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return fmt.Sprintf("gateway returned HTTP %d: %s", res.StatusCode, string(body)), true
 	}
 
@@ -161,6 +177,8 @@ func handleMCPTool(client *http.Client, baseURL, name string) (string, bool) {
 		return string(b), false
 	case "byom_stats":
 		return formatCompactStats(parsed["summary"]), false
+	case "byom_models":
+		return formatMCPModels(parsed["models"], args)
 	case "byom_routes":
 		compact := map[string]any{
 			"routing":    parsed["routing"],
@@ -171,6 +189,87 @@ func handleMCPTool(client *http.Client, baseURL, name string) (string, bool) {
 	default:
 		return "unknown tool: " + name, true
 	}
+}
+
+func formatMCPModels(raw any, args map[string]any) (string, bool) {
+	provider, _ := args["provider"].(string)
+	capability, _ := args["capability"].(string)
+	query, _ := args["query"].(string)
+	if capability != "" && capability != "image" && capability != "video" && capability != "tools" && capability != "reasoning" {
+		return "invalid capability", true
+	}
+	offset, limit := 0, 20
+	if rawOffset, exists := args["offset"]; exists && rawOffset != nil {
+		n, ok := rawOffset.(float64)
+		if !ok || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n >= float64(math.MaxInt32) || math.Trunc(n) != n {
+			return "invalid offset", true
+		}
+		offset = int(n)
+	}
+	if rawLimit, exists := args["limit"]; exists && rawLimit != nil {
+		n, ok := rawLimit.(float64)
+		if !ok || math.IsNaN(n) || math.IsInf(n, 0) || n < 1 || math.Trunc(n) != n {
+			return "invalid limit", true
+		}
+		if n > 100 {
+			limit = 100
+		} else {
+			limit = int(n)
+		}
+	}
+	var matches []map[string]any
+	models, _ := raw.([]any)
+	for _, item := range models {
+		model, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		providerID, _ := model["providerId"].(string)
+		if provider != "" && !strings.EqualFold(provider, providerID) {
+			continue
+		}
+		if capability == "tools" && model["supportsTools"] != true || capability == "reasoning" && model["reasoning"] != true {
+			continue
+		}
+		if capability == "image" || capability == "video" {
+			found := false
+			inputs, _ := model["inputs"].([]any)
+			for _, input := range inputs {
+				if input == capability {
+					found = true
+				}
+			}
+			if !found {
+				continue
+			}
+		}
+		if query != "" {
+			found := false
+			for _, key := range []string{"ref", "alias", "name", "providerId", "providerName"} {
+				value, _ := model[key].(string)
+				if strings.Contains(strings.ToLower(value), strings.ToLower(query)) {
+					found = true
+				}
+			}
+			if !found {
+				continue
+			}
+		}
+		safe := map[string]any{}
+		for _, key := range []string{"ref", "alias", "name", "providerId", "providerName", "enabled", "inputs", "contextWindow", "maxTokens", "reasoning", "supportsTools", "tags"} {
+			if value, ok := model[key]; ok {
+				safe[key] = value
+			}
+		}
+		matches = append(matches, safe)
+	}
+	total := len(matches)
+	start := min(offset, total)
+	end := min(start+limit, total)
+	page := make([]map[string]any, 0, end-start)
+	page = append(page, matches[start:end]...)
+	b, _ := json.Marshal(map[string]any{"models": page, "total": total, "offset": offset, "limit": limit})
+	return string(b), false
 }
 
 const (
@@ -251,6 +350,9 @@ func formatCompactStats(raw any) string {
 	summary, ok := raw.(map[string]any)
 	if !ok || summary == nil {
 		b, _ := json.MarshalIndent(raw, "", "  ")
+		if len(b) > maxMCPStatsBytes {
+			return `{"truncated":true}`
+		}
 		return string(b)
 	}
 	out := make(map[string]any, len(summary))
@@ -303,6 +405,32 @@ func formatCompactStats(raw any) string {
 		out["recentRequestsOmitted"] = true
 		b, _ = json.MarshalIndent(out, "", "  ")
 	}
+	for _, key := range []string{"byModel", "byAccount", "byProvider", "bySubagent"} {
+		entries, ok := out[key].([]any)
+		if !ok || len(entries) == 0 {
+			continue
+		}
+		out[key+"Total"] = len(entries)
+		for len(entries) > 0 {
+			entries = entries[:len(entries)/2]
+			out[key] = entries
+			b, _ = json.MarshalIndent(out, "", "  ")
+			if len(b) <= maxMCPStatsBytes {
+				return string(b)
+			}
+		}
+	}
+	if len(b) > maxMCPStatsBytes {
+		out = map[string]any{"estimatedCostUsd": summary["estimatedCostUsd"], "savings": summary["savings"], "truncated": true}
+		b, _ = json.MarshalIndent(out, "", "  ")
+		if len(b) > maxMCPStatsBytes {
+			out = map[string]any{"truncated": true}
+			if cost, ok := summary["estimatedCostUsd"].(float64); ok {
+				out["estimatedCostUsd"] = cost
+			}
+			b, _ = json.MarshalIndent(out, "", "  ")
+		}
+	}
 	return string(b)
 }
 
@@ -314,7 +442,7 @@ func formatCompactStats(raw any) string {
 // utils.scrubMessage when a SessionStart hook returns an injectSteps payload
 // (its proto scrubber mishandles the metadata map). The plugin therefore no
 // longer registers any lifecycle hooks; status is surfaced via the Studio UI
-// and the read-only MCP tools instead. This stub makes sure a stale hooks.json
+// and MCP telemetry tools instead. This stub makes sure a stale hooks.json
 // from an old install can never take a session down.
 func RunSessionStartHook(gatewayBaseURL string) {
 	// Drain stdin with a short bound so an unclosed pipe never hangs session start

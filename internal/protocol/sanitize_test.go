@@ -8,6 +8,30 @@ import (
 	"agy-byom/internal/config"
 )
 
+func TestSanitizeOrphanNestedToolResultDoesNotSerializeImage(t *testing.T) {
+	const imageData = "ZmFrZS1pbWFnZQ=="
+	structured := []AnthropicContentBlock{
+		{Type: "text", Text: "safe nested text"},
+		{Type: "image", Source: &AnthropicMediaSource{Type: "base64", MediaType: "image/png", Data: imageData}},
+	}
+	raw, err := json.Marshal(structured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var generic []any
+	if err := json.Unmarshal(raw, &generic); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]any{"typed": structured, "generic": generic} {
+		t.Run(name, func(t *testing.T) {
+			out := toolResultAsText(AnthropicContentBlock{Type: "tool_result", Content: content})
+			if out.Type != "text" || !strings.Contains(out.Text, "safe nested text") || !strings.Contains(out.Text, "[Attached image omitted]") || strings.Contains(out.Text, imageData) {
+				t.Fatalf("unsafe degraded tool result: %+v", out)
+			}
+		})
+	}
+}
+
 // Reproduces the context-summarization failure: a functionResponse whose
 // functionCall was summarized away must not reach the upstream as tool_result.
 func TestSanitizeOrphanToolResultAndToolUse(t *testing.T) {

@@ -1,9 +1,12 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -180,34 +183,15 @@ func (s *Store) UpdateFromAPI(incoming Config) (Config, error) {
 	defer s.writeMu.Unlock()
 
 	current := s.Get()
-	existingSecrets := make(map[string]SecretString, len(current.Providers))
-	existingHeaders := make(map[string]map[string]string, len(current.Providers))
-	for _, p := range current.Providers {
-		existingSecrets[p.ID] = p.APIKey
-		existingHeaders[p.ID] = p.CustomHeaders
+	existing := make(map[string]*ProviderConfig, len(current.Providers))
+	for i := range current.Providers {
+		p := &current.Providers[i]
+		existing[p.ID] = p
 	}
-
 	for i := range incoming.Providers {
 		p := &incoming.Providers[i]
-		raw := p.APIKey.Expose()
-		if raw == "" || strings.Contains(raw, "••••") || raw == "[REDACTED]" {
-			if prev, ok := existingSecrets[p.ID]; ok {
-				p.APIKey = prev
-			} else if strings.Contains(raw, "••••") || raw == "[REDACTED]" {
-				return Config{}, fmt.Errorf("provider %q: masked placeholder cannot be used as a new apiKey", p.ID)
-			}
-		}
-		if len(p.CustomHeaders) > 0 {
-			prevHdrs := existingHeaders[p.ID]
-			for hk, hv := range p.CustomHeaders {
-				if hv == "" || strings.Contains(hv, "••••") || hv == "[REDACTED]" {
-					if pv, ok := prevHdrs[hk]; ok {
-						p.CustomHeaders[hk] = pv
-					} else if strings.Contains(hv, "••••") || hv == "[REDACTED]" {
-						return Config{}, fmt.Errorf("provider %q header %q: masked placeholder cannot be saved for new header", p.ID, hk)
-					}
-				}
-			}
+		if err := ResolveProviderCredentials(p, existing[p.ID], false); err != nil {
+			return Config{}, err
 		}
 	}
 
@@ -215,6 +199,284 @@ func (s *Store) UpdateFromAPI(incoming Config) (Config, error) {
 		return Config{}, err
 	}
 	return s.Get(), nil
+}
+
+const maxConfigTransferBytes = 2 << 20
+
+func sanitizeExportedBaseURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	const acctPlaceholder = "{accountId}"
+	sentinel := "byomaccountid"
+	for strings.Contains(raw, sentinel) {
+		sentinel += "x"
+	}
+	work := raw
+	hasPlaceholder := strings.Contains(work, acctPlaceholder)
+	if hasPlaceholder {
+		work = strings.ReplaceAll(work, acctPlaceholder, sentinel)
+	}
+	u, err := url.Parse(work)
+	if err != nil {
+		if idx := strings.IndexAny(raw, "?#"); idx >= 0 {
+			return raw[:idx]
+		}
+		return raw
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	cleaned := u.String()
+	if hasPlaceholder {
+		cleaned = strings.ReplaceAll(cleaned, sentinel, acctPlaceholder)
+	}
+	return cleaned
+}
+
+// ExportRedactedConfig exports configuration without credential values or local
+// access-control settings. It never reads separately stored OAuth tokens.
+func (s *Store) ExportRedactedConfig(format string) ([]byte, error) {
+	cfg := s.Get()
+	for i := range cfg.Providers {
+		cfg.Providers[i].BaseURL = sanitizeExportedBaseURL(cfg.Providers[i].BaseURL)
+		cfg.Providers[i].APIKey = NewSecret("")
+		for name := range cfg.Providers[i].CustomHeaders {
+			cfg.Providers[i].CustomHeaders[name] = ""
+		}
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	for section, names := range map[string][]string{
+		"server":      {"allowInsecureLan"},
+		"antigravity": {"unlockOrchestrator", "extraOrchestrators"},
+	} {
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(fields[section], &object); err != nil {
+			return nil, err
+		}
+		for _, name := range names {
+			delete(object, name)
+		}
+		fields[section], err = json.Marshal(object)
+		if err != nil {
+			return nil, err
+		}
+	}
+	raw, err = json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "", "json":
+		return raw, nil
+	case "base64":
+		return []byte(base64.StdEncoding.EncodeToString(raw)), nil
+	default:
+		return nil, fmt.Errorf("unknown export format %q", format)
+	}
+}
+
+// ImportConfig atomically merges or replaces the vault configuration while
+// preserving local-only controls, paths, and same-origin credential bindings.
+func (s *Store) ImportConfig(data []byte, mode string) (Config, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		mode = "merge"
+	}
+	if mode != "merge" && mode != "replace" {
+		return Config{}, fmt.Errorf("unknown import mode %q", mode)
+	}
+	if len(data) > maxConfigTransferBytes {
+		return Config{}, errors.New("config import exceeds 2 MiB")
+	}
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 {
+		return Config{}, errors.New("config import is empty")
+	}
+	if data[0] != '{' {
+		encoded := string(data)
+		if data[0] == '"' {
+			if err := json.Unmarshal(data, &encoded); err != nil {
+				return Config{}, errors.New("invalid encoded config")
+			}
+		}
+		decoded, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(encoded))
+		if err != nil {
+			return Config{}, errors.New("invalid base64 config")
+		}
+		if len(decoded) > maxConfigTransferBytes {
+			return Config{}, errors.New("decoded config import exceeds 2 MiB")
+		}
+		data = bytes.TrimSpace(decoded)
+	}
+	if len(data) == 0 || data[0] != '{' {
+		return Config{}, errors.New("config import must be a JSON object")
+	}
+	var incoming Config
+	if err := json.Unmarshal(data, &incoming); err != nil {
+		return Config{}, fmt.Errorf("invalid config JSON: %w", err)
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	current := s.Get()
+	existing := make(map[string]*ProviderConfig, len(current.Providers))
+	for i := range current.Providers {
+		existing[current.Providers[i].ID] = &current.Providers[i]
+	}
+	seenProviders := make(map[string]bool)
+	importedModels := make(map[string]bool)
+	for i := range incoming.Providers {
+		p := &incoming.Providers[i]
+		p.ID = strings.TrimSpace(p.ID)
+		if seenProviders[p.ID] {
+			return Config{}, fmt.Errorf("duplicate provider id %q", p.ID)
+		}
+		seenProviders[p.ID] = true
+		for j := range p.Models {
+			p.Models[j].ID = strings.TrimSpace(p.Models[j].ID)
+			key := p.ID + "\x00" + p.Models[j].ID
+			if importedModels[key] {
+				return Config{}, fmt.Errorf("duplicate model id %q for provider %q", p.Models[j].ID, p.ID)
+			}
+			importedModels[key] = true
+		}
+		if err := ResolveProviderCredentials(p, existing[p.ID], false); err != nil {
+			return Config{}, err
+		}
+	}
+	next := incoming
+	if mode == "merge" {
+		next = mergeTransferredConfig(current, incoming, importedModels)
+	}
+	next.Server.AllowInsecureLAN = current.Server.AllowInsecureLAN
+	next.Antigravity.UnlockOrchestrator = current.Antigravity.UnlockOrchestrator
+	next.Antigravity.ExtraOrchestrators = cloneStrings(current.Antigravity.ExtraOrchestrators)
+	next.Antigravity.SettingsPath = current.Antigravity.SettingsPath
+	next.Antigravity.IDESettingsPath = current.Antigravity.IDESettingsPath
+	next.Antigravity.HubSettingsPath = current.Antigravity.HubSettingsPath
+	if err := s.saveLocked(next); err != nil {
+		return Config{}, err
+	}
+	return s.Get(), nil
+}
+
+func mergeTransferredConfig(current, incoming Config, importedModels map[string]bool) Config {
+	next := cloneConfig(current)
+	indices := make(map[string]int, len(next.Providers))
+	for i, p := range next.Providers {
+		indices[p.ID] = i
+	}
+	for _, p := range incoming.Providers {
+		if i, found := indices[p.ID]; found {
+			models := append([]ModelConfig(nil), next.Providers[i].Models...)
+			modelIndices := make(map[string]int, len(models))
+			for j, m := range models {
+				modelIndices[m.ID] = j
+			}
+			for _, m := range p.Models {
+				if j, ok := modelIndices[m.ID]; ok {
+					models[j] = m
+				} else {
+					modelIndices[m.ID] = len(models)
+					models = append(models, m)
+				}
+			}
+			p.Models = models
+			next.Providers[i] = p
+		} else {
+			indices[p.ID] = len(next.Providers)
+			next.Providers = append(next.Providers, p)
+		}
+	}
+	// Keep aliases of untouched models stable, then disambiguate imported ones.
+	used := make(map[string]bool)
+	for _, p := range next.Providers {
+		for _, m := range p.Models {
+			if !importedModels[p.ID+"\x00"+m.ID] {
+				used[m.Alias] = true
+			}
+		}
+	}
+	for i := range next.Providers {
+		p := &next.Providers[i]
+		for j := range p.Models {
+			m := &p.Models[j]
+			if !importedModels[p.ID+"\x00"+m.ID] {
+				continue
+			}
+			alias := strings.TrimSpace(m.Alias)
+			if alias == "" {
+				alias = SanitizeModelAlias(m.ID)
+			}
+			if used[alias] {
+				base := SanitizeModelAlias(p.ID) + "-" + alias
+				alias = base
+				for n := 2; used[alias]; n++ {
+					alias = fmt.Sprintf("%s-%d", base, n)
+				}
+			}
+			m.Alias = alias
+			used[alias] = true
+		}
+	}
+	mergeTransferredRouting(&next.Routing, incoming.Routing)
+	next.Antigravity.ExposeTierAliases = next.Antigravity.ExposeTierAliases || incoming.Antigravity.ExposeTierAliases
+	next.Antigravity.EnableContextTrim = next.Antigravity.EnableContextTrim || incoming.Antigravity.EnableContextTrim
+	return next
+}
+
+func mergeTransferredRouting(dst *RoutingConfig, src RoutingConfig) {
+	for _, pair := range []struct {
+		dst *string
+		src string
+	}{
+		{&dst.DefaultModel, src.DefaultModel}, {&dst.BackgroundModel, src.BackgroundModel},
+		{&dst.BackgroundEffort, src.BackgroundEffort}, {&dst.CompactionEffort, src.CompactionEffort},
+		{&dst.MultimodalModel, src.MultimodalModel},
+	} {
+		if strings.TrimSpace(pair.src) != "" {
+			*pair.dst = pair.src
+		}
+	}
+	if dst.TierMap == nil {
+		dst.TierMap = make(map[string]string)
+	}
+	for k, v := range src.TierMap {
+		dst.TierMap[k] = v
+	}
+	if dst.SubagentRoutes == nil {
+		dst.SubagentRoutes = make(map[string]SubagentRouteConfig)
+	}
+	for k, v := range src.SubagentRoutes {
+		dst.SubagentRoutes[k] = v
+	}
+	if src.SubagentRoutingEnabled != nil {
+		dst.SubagentRoutingEnabled = boolPtr(*src.SubagentRoutingEnabled)
+	}
+	seen := make(map[string]bool)
+	for _, ref := range dst.FallbackOrder {
+		seen[ref] = true
+	}
+	for _, ref := range src.FallbackOrder {
+		if !seen[ref] {
+			dst.FallbackOrder = append(dst.FallbackOrder, ref)
+			seen[ref] = true
+		}
+	}
+	dst.BackgroundGuard = dst.BackgroundGuard || src.BackgroundGuard
+	dst.MultimodalAutoRoute = dst.MultimodalAutoRoute || src.MultimodalAutoRoute
+	dst.FallbackEnabled = dst.FallbackEnabled || src.FallbackEnabled
+	dst.PromptCacheControl = dst.PromptCacheControl || src.PromptCacheControl
 }
 
 func (s *Store) writeAtomic(cfg Config) error {
@@ -453,6 +715,10 @@ func cloneConfig(cfg Config) Config {
 			cm.Roles = append([]string{}, m.Roles...)
 			cm.Tags = append([]string{}, m.Tags...)
 			cm.Thinking.Efforts = append([]string{}, m.Thinking.Efforts...)
+			if m.Pricing != nil {
+				pricing := *m.Pricing
+				cm.Pricing = &pricing
+			}
 			cp.Models[j] = cm
 		}
 		out.Providers[i] = cp

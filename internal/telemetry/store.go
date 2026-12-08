@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -34,6 +35,7 @@ type RequestEvent struct {
 	CacheReadTokens   int       `json:"cacheReadTokens"`
 	CacheCreateTokens int       `json:"cacheCreateTokens"`
 	CacheUnknown      bool      `json:"cacheUnknown,omitempty"` // upstream caches but reports no counts
+	EstimatedCostUSD  float64   `json:"estimatedCostUsd"`
 	ContextWindow     int       `json:"contextWindow,omitempty"`
 	Error             string    `json:"error,omitempty"`
 }
@@ -70,6 +72,7 @@ type ModelStats struct {
 	TotalLatencyMs    int64   `json:"totalLatencyMs"`
 	TotalTTFTMs       int64   `json:"totalTtftMs"`
 	TTFTCount         int64   `json:"ttftCount"`
+	EstimatedCostUSD  float64 `json:"estimatedCostUsd"`
 }
 
 type SubagentStats struct {
@@ -97,6 +100,7 @@ type ProviderStats struct {
 	AvgTTFTMs         int64   `json:"avgTtftMs"`
 	EquivUSD          float64 `json:"equivUsd"`
 	CacheSavedUSD     float64 `json:"cacheSavedUsd"`
+	EstimatedCostUSD  float64 `json:"estimatedCostUsd"`
 	ModelCount        int     `json:"modelCount"`
 }
 
@@ -117,15 +121,17 @@ type AccountStats struct {
 	TotalTTFTMs       int64     `json:"totalTtftMs"`
 	TTFTCount         int64     `json:"ttftCount"`
 	LastRequestAt     time.Time `json:"lastRequestAt,omitempty"`
+	EstimatedCostUSD  float64   `json:"estimatedCostUsd"`
 }
 
 type TimeBucket struct {
-	Key             string `json:"key"` // YYYY-MM-DD or YYYY-MM-DDTHH
-	Requests        int64  `json:"requests"`
-	Errors          int64  `json:"errors"`
-	InputTokens     int64  `json:"inputTokens"`
-	OutputTokens    int64  `json:"outputTokens"`
-	CacheReadTokens int64  `json:"cacheReadTokens"`
+	Key              string  `json:"key"` // YYYY-MM-DD or YYYY-MM-DDTHH
+	Requests         int64   `json:"requests"`
+	Errors           int64   `json:"errors"`
+	InputTokens      int64   `json:"inputTokens"`
+	OutputTokens     int64   `json:"outputTokens"`
+	CacheReadTokens  int64   `json:"cacheReadTokens"`
+	EstimatedCostUSD float64 `json:"estimatedCostUsd"`
 }
 
 type Summary struct {
@@ -140,6 +146,7 @@ type Summary struct {
 	AvgLatencyMs       int64            `json:"avgLatencyMs"`
 	LatestContext      *ContextSnapshot `json:"latestContext,omitempty"`
 	Savings            SavingsSnapshot  `json:"savings"`
+	EstimatedCostUSD   float64          `json:"estimatedCostUsd"`
 	ByProvider         []ProviderStats  `json:"byProvider"`
 	ByAccount          []AccountStats   `json:"byAccount"`
 	ByModel            []ModelStats     `json:"byModel"`
@@ -157,6 +164,7 @@ type persistedState struct {
 	TotalCacheRead   int64                     `json:"totalCacheRead"`
 	TotalCacheCreate int64                     `json:"totalCacheCreate"`
 	TotalLatencyMs   int64                     `json:"totalLatencyMs"`
+	EstimatedCostUSD float64                   `json:"estimatedCostUsd"`
 	ByModel          map[string]*ModelStats    `json:"byModel"`
 	ByAccount        map[string]*AccountStats  `json:"byAccount,omitempty"`
 	BySubagent       map[string]*SubagentStats `json:"bySubagent,omitempty"`
@@ -197,7 +205,50 @@ func NewStore(dataDir string) *Store {
 	return s
 }
 
+// SanitizeEstimatedCost keeps invalid arithmetic out of telemetry and JSON.
+func SanitizeEstimatedCost(cost float64) float64 {
+	if !(cost > 0) || math.IsInf(cost, 0) {
+		return 0
+	}
+	return cost
+}
+
+func addEstimatedCost(acc, delta float64) float64 {
+	acc = SanitizeEstimatedCost(acc)
+	delta = SanitizeEstimatedCost(delta)
+	sum := acc + delta
+	if math.IsInf(sum, 1) || math.IsNaN(sum) {
+		return math.MaxFloat64
+	}
+	return sum
+}
+
+func sanitizeEstimatedCosts(st *persistedState) {
+	st.EstimatedCostUSD = SanitizeEstimatedCost(st.EstimatedCostUSD)
+	for _, model := range st.ByModel {
+		if model != nil {
+			model.EstimatedCostUSD = SanitizeEstimatedCost(model.EstimatedCostUSD)
+		}
+	}
+	for _, account := range st.ByAccount {
+		if account != nil {
+			account.EstimatedCostUSD = SanitizeEstimatedCost(account.EstimatedCostUSD)
+		}
+	}
+	for _, buckets := range []map[string]*TimeBucket{st.Hourly, st.Daily} {
+		for _, bucket := range buckets {
+			if bucket != nil {
+				bucket.EstimatedCostUSD = SanitizeEstimatedCost(bucket.EstimatedCostUSD)
+			}
+		}
+	}
+	for i := range st.Recent {
+		st.Recent[i].EstimatedCostUSD = SanitizeEstimatedCost(st.Recent[i].EstimatedCostUSD)
+	}
+}
+
 func (s *Store) Record(ev RequestEvent) {
+	ev.EstimatedCostUSD = SanitizeEstimatedCost(ev.EstimatedCostUSD)
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()
 	}
@@ -212,6 +263,7 @@ func (s *Store) Record(ev RequestEvent) {
 	s.state.TotalCacheRead += int64(ev.CacheReadTokens)
 	s.state.TotalCacheCreate += int64(ev.CacheCreateTokens)
 	s.state.TotalLatencyMs += ev.LatencyMs
+	s.state.EstimatedCostUSD = addEstimatedCost(s.state.EstimatedCostUSD, ev.EstimatedCostUSD)
 
 	ref := ev.ModelRef
 	if ref == "" {
@@ -235,6 +287,7 @@ func (s *Store) Record(ev RequestEvent) {
 	ms.CacheReadTokens += int64(ev.CacheReadTokens)
 	ms.CacheCreateTokens += int64(ev.CacheCreateTokens)
 	ms.CacheUnknown = ms.CacheUnknown || ev.CacheUnknown
+	ms.EstimatedCostUSD = addEstimatedCost(ms.EstimatedCostUSD, ev.EstimatedCostUSD)
 	ms.TotalLatencyMs += ev.LatencyMs
 	if ev.TTFTMs > 0 {
 		ms.TotalTTFTMs += ev.TTFTMs
@@ -302,6 +355,7 @@ func (s *Store) Flush() {
 		s.mu.Unlock()
 		return
 	}
+	sanitizeEstimatedCosts(&s.state)
 	data, err := json.Marshal(s.state)
 	path := s.filePath
 	gen := s.gen
@@ -401,6 +455,7 @@ func (s *Store) Summary(recentLimit int) Summary {
 		TotalOutputTokens: s.state.TotalOutput,
 		TotalCacheRead:    s.state.TotalCacheRead,
 		TotalCacheCreate:  s.state.TotalCacheCreate,
+		EstimatedCostUSD:  SanitizeEstimatedCost(s.state.EstimatedCostUSD),
 	}
 	if sum.TotalRequests > 0 {
 		sum.AvgLatencyMs = s.state.TotalLatencyMs / sum.TotalRequests
@@ -491,6 +546,7 @@ func (s *Store) Summary(recentLimit int) Summary {
 		pa.stats.CacheReadTokens += cp.CacheReadTokens
 		pa.stats.CacheCreateTokens += cp.CacheCreateTokens
 		pa.stats.CacheUnknown = pa.stats.CacheUnknown || cp.CacheUnknown
+		pa.stats.EstimatedCostUSD = addEstimatedCost(pa.stats.EstimatedCostUSD, cp.EstimatedCostUSD)
 		pa.stats.ModelCount++
 		pa.totalLatMs += cp.TotalLatencyMs
 		pa.totalTTFT += cp.TotalTTFTMs
@@ -588,6 +644,7 @@ func addAccountEvent(m map[string]*AccountStats, ev RequestEvent) {
 	as.CacheReadTokens += int64(ev.CacheReadTokens)
 	as.CacheCreateTokens += int64(ev.CacheCreateTokens)
 	as.CacheUnknown = as.CacheUnknown || ev.CacheUnknown
+	as.EstimatedCostUSD = addEstimatedCost(as.EstimatedCostUSD, ev.EstimatedCostUSD)
 	as.TotalLatencyMs += ev.LatencyMs
 	if ev.TTFTMs > 0 {
 		as.TotalTTFTMs += ev.TTFTMs
@@ -630,6 +687,7 @@ func addBucket(b *TimeBucket, ev RequestEvent) {
 	b.InputTokens += int64(ev.InputTokens)
 	b.OutputTokens += int64(ev.OutputTokens)
 	b.CacheReadTokens += int64(ev.CacheReadTokens)
+	b.EstimatedCostUSD = addEstimatedCost(b.EstimatedCostUSD, ev.EstimatedCostUSD)
 }
 
 func sortedBuckets(m map[string]*TimeBucket, limit int) []TimeBucket {
@@ -676,6 +734,7 @@ func (s *Store) load() {
 		_ = os.WriteFile(s.filePath+".bad", raw, 0o600)
 		return
 	}
+	sanitizeEstimatedCosts(&st)
 	if st.ByModel == nil {
 		st.ByModel = make(map[string]*ModelStats)
 	}

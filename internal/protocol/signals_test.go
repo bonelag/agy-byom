@@ -1,9 +1,97 @@
 package protocol
 
 import (
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestExtractRequestSignalsNestedMedia(t *testing.T) {
+	makeRequest := func(payload string) *GeminiRequest {
+		body := map[string]any{"contents": []any{map[string]any{"role": "user", "parts": []any{
+			map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": payload}},
+			map[string]any{"functionResponse": map[string]any{"name": "inspect", "response": map[string]any{"ok": true}, "parts": []any{
+				map[string]any{"text": "nested text"},
+				map[string]any{"inlineData": map[string]any{"mimeType": "image/jpeg", "data": payload}},
+				map[string]any{"functionResponse": map[string]any{"name": "nested", "response": map[string]any{}, "parts": []any{
+					map[string]any{"fileData": map[string]any{"mimeType": "video/mp4", "fileUri": "https://media.example/video"}},
+				}}},
+			}}},
+		}}}}
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var req GeminiRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Fatal(err)
+		}
+		return &req
+	}
+	small := ExtractRequestSignals(makeRequest("x"))
+	large := ExtractRequestSignals(makeRequest(strings.Repeat("x", 160000)))
+	if !large.HasImage || !large.HasVideo {
+		t.Fatalf("nested media not detected: %+v", large)
+	}
+	if large.ApproxInputTokens < 2*1024 {
+		t.Fatalf("images not included in estimate: %d", large.ApproxInputTokens)
+	}
+	if large.ApproxInputTokens != small.ApproxInputTokens {
+		t.Fatalf("image base64 counted as text: small=%d large=%d", small.ApproxInputTokens, large.ApproxInputTokens)
+	}
+}
+
+func TestExtractRequestSignalsLimitsNestedMediaDepth(t *testing.T) {
+	var part any = map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": "x"}}
+	for i := 0; i < 5; i++ {
+		part = map[string]any{"functionResponse": map[string]any{"name": "nested", "response": map[string]any{}, "parts": []any{part}}}
+	}
+	raw, _ := json.Marshal(map[string]any{"contents": []any{map[string]any{"role": "user", "parts": []any{part}}}})
+	var req GeminiRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatal(err)
+	}
+	if sig := ExtractRequestSignals(&req); sig.HasImage {
+		t.Fatal("media deeper than four nested levels was inspected")
+	}
+}
+
+func TestExtractRequestSignalsCompactionFingerprint(t *testing.T) {
+	legacy := "You have been working on the task described above but have not yet completed it. Write a continuation summary that will allow you (or another instance of yourself) to resume work efficiently in a future context window where the full conversation history will NOT be available. Do not call any tools, simply just provide the summary based on the information available in the current context window. 1. **Task Overview** 2. **Progress** 3. **Key Findings** 4. **Active Context** 5. **Next Steps** 6. **Commitments & Constraints** Wrap your response in <summary></summary> tags."
+	session := "Your main task now is to generate a continuation summary of this session. Another agent will read ONLY this summary to continue the work. 1. Outstanding User Requests 2. User Knowledge 3. Work Accomplished 4. Model Knowledge 5. Files and Code 6. Current Work and Next Steps Do not call any tools. You must respond directly with the summary without calling any tools or attempting further investigation."
+	request := func(role, text string) *GeminiRequest {
+		return &GeminiRequest{Contents: []GeminiContent{{Role: role, Parts: []GeminiPart{{Text: text}}}}}
+	}
+	splitAt := strings.Index(legacy, " 3. **Key Findings**")
+	split := &GeminiRequest{Contents: []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: legacy[:splitAt]}, {Text: "\n" + legacy[splitAt:]}}}}}
+	mixed := request("user", session)
+	mixed.Contents[0].Parts[0].InlineData = &GeminiInlineData{MimeType: "image/png", Data: "x"}
+	history := request("user", session)
+	history.Contents = append(history.Contents, GeminiContent{Role: "user", Parts: []GeminiPart{{Text: "continue coding"}}})
+	for _, tc := range []struct {
+		name string
+		req  *GeminiRequest
+		want bool
+	}{
+		{"legacy", request("user", legacy), true}, {"session", request("user", session), true},
+		{"whitespace and split", split, true}, {"quoted", request("user", "Quoted history: "+session), false},
+		{"incomplete", request("user", strings.Replace(session, "3. Work Accomplished", "", 1)), false},
+		{"ordinary summary", request("user", "Please summarize this session."), false},
+		{"history not final", history, false}, {"model role", request("model", session), false},
+		{"mixed media", mixed, false}, {"nil", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			field := reflect.ValueOf(ExtractRequestSignals(tc.req)).FieldByName("IsCompaction")
+			if !field.IsValid() || field.Kind() != reflect.Bool {
+				t.Fatal("RequestSignals lacks IsCompaction")
+			}
+			if got := field.Bool(); got != tc.want {
+				t.Fatalf("IsCompaction = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 func requestForSubagentSignals(system, user string, tools ...string) *GeminiRequest {
 	req := &GeminiRequest{}

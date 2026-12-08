@@ -238,7 +238,8 @@ func BuildKiroRequest(req *AnthropicRequest, model, profile string, thinking boo
 					u.Images = append(u.Images, img)
 				}
 			case "tool_result":
-				out := kiroResultText(p.Content)
+				out, lifted := kiroToolResultTextAndImages(p.Content)
+				u.Images = append(u.Images, lifted...)
 				if len(out) > kiroResultLimit {
 					out = out[:kiroResultLimit] + "\n… (cut)"
 				}
@@ -428,19 +429,36 @@ func kiroToolInput(v any) json.RawMessage {
 	return b
 }
 
-func kiroResultText(v any) string {
-	switch t := v.(type) {
-	case nil:
-		return ""
-	case string:
-		return t
-	default:
-		b, err := json.Marshal(t)
-		if err != nil {
-			return fmt.Sprint(t)
-		}
-		return string(b)
+func kiroToolResultTextAndImages(v any) (string, []kiroImage) {
+	blocks, ok := structuredToolResultBlocks(v)
+	if !ok {
+		return toolResultContentText(v, "[Attached image omitted]"), nil
 	}
+	var texts []string
+	var images []kiroImage
+	for _, block := range blocks {
+		switch block.Type {
+		case "text":
+			if block.Text != "" {
+				texts = append(texts, block.Text)
+			}
+		case "image":
+			if block.Source != nil && block.Source.Type == "base64" && isMimePrefix(block.Source.MediaType, "image/") && block.Source.Data != "" {
+				if _, err := base64.StdEncoding.Strict().DecodeString(block.Source.Data); err == nil {
+					img := kiroImage{Format: kiroImageFormat(block.Source.MediaType)}
+					img.Source.Bytes = block.Source.Data
+					images = append(images, img)
+					continue
+				}
+			}
+			texts = append(texts, "[Attached image omitted]")
+		}
+	}
+	return strings.Join(texts, "\n"), images
+}
+
+func kiroResultText(v any) string {
+	return toolResultContentText(v, "[Attached image omitted]")
 }
 
 func hasKiroCall(calls []kiroToolUse, id string) bool {

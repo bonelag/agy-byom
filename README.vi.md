@@ -41,13 +41,15 @@ Mục 6 trong [Điều khoản bổ sung của Antigravity](https://antigravity.
 
 ## Điểm nổi bật
 
-- **Mọi giao thức provider:** Anthropic Messages (`/v1/messages`, điểm ngắt prompt cache trượt, adaptive thinking), OpenAI Chat Completions và OpenAI Responses API.
+- **Mọi giao thức provider:** Anthropic Messages (`/v1/messages`, điểm ngắt prompt cache trượt, adaptive thinking và ranh giới thinking chưa ký tách biệt `api.anthropic.com` / Claude với các backend không phải Claude), OpenAI Chat Completions (kèm tùy chọn `preserveReasoning` tắt mặc định), OpenAI Responses API, và prefix `developer` cache được cho GPT-6.2 Codex (`gpt-6.2-astra` / `gpt-6.2-sol`).
 - **Pool nhiều tài khoản ChatGPT Subscription** (Free/Plus/Pro qua Codex OAuth hoặc nhập `~/.codex/auth.json`): xoay vòng Fill-First / Round-Robin với sticky window giữ cache nóng, tự động cooldown khi gặp 429, và thanh quota trực tiếp từng tài khoản kèm đếm ngược reset.
 - **Kiro subscription:** đăng nhập qua trình duyệt hoặc dùng lại phiên `kiro-cli` / Kiro IDE, kèm mức dùng credit trực tiếp và thời điểm reset trong Studio.
 - **Orchestrator + Executor + `/swarm`:** pha trộn tự do BYOM với model gốc; `ReplayCache` phía server có giới hạn thay cho `thoughtSignature` của Gemini, tránh lỗi HTTP 400 `INVALID_THOUGHT_SIGNATURE` khi đổi model.
 - **Định tuyến subagent tùy chọn & mức thinking mở rộng:** gán model/effort riêng cho 9 chế độ subagent (`Research`, `Browser`, `Self`, `Swarm`, `Image generator`, `Run workflow`, `Teamwork`, `Boost`, `Find skills`) kèm thống kê `BySubagent` trong Studio, hỗ trợ effort `max`/`ultra` có tự clamp theo từng provider, và mở rộng lên 979 slot placeholder trong catalog.
 - **BYOM Studio 5 tab** (`Models`, `Usage`, `Connect`, `More`, `Advanced`) lấy style từ chính theme token của Antigravity — bật/tắt model tức thì, số liệu theo provider, và cả trên trình duyệt tại `/studio`.
-- **LLM cục bộ + MCP + thông báo cập nhật:** tự phát hiện Ollama / LM Studio / vLLM / llama.cpp, kiểm tra gọi tool thật (`Test tools`), telemetry chỉ đọc (`byom_status`, `byom_stats`, `byom_routes`), và báo bản phát hành mới trong Studio, MCP và CLI.
+- **LLM cục bộ + MCP chỉ đọc + thông báo cập nhật:** tự phát hiện Ollama / LM Studio / vLLM / llama.cpp, kiểm tra gọi tool thật (`Test tools`), telemetry & liệt kê model MCP hoàn toàn chỉ đọc (`byom_status`, `byom_stats`, `byom_routes`, `byom_models`), và báo bản phát hành mới trong Studio, MCP và CLI.
+- **Ngữ cảnh, compaction & chi phí model:** cấu hình `systemPrompt`, `compactionEffort` và bảng giá theo triệu token (`inputPerM`, `outputPerM`, `cacheReadPerM`, `cacheCreatePerM`). Request compaction giữ nguyên model chính đang chọn với `SkipCache: true` và áp dụng effort riêng (giữ `"none"` trên OpenAI Responses chính thức, clamp `"none"` → `"low"` trên Codex, tắt trên Anthropic/Chat Completions). Cắt ngữ cảnh (`antigravity.enableContextTrim`) mặc định tắt (opt-in) và tự fallback sang model lớn hơn khi vượt ngân sách. **Configured Estimated Cost** và **Reference API Equivalent** là hai ước tính độc lập, không phải hóa đơn.
+- **Chuyển cấu hình đã ẩn bí mật & preset thống nhất:** xuất JSON hoặc base64 rồi nhập lại theo chế độ `merge` hoặc `replace` cùng bộ preset thống nhất (`agy-byom presets --json`, bao gồm Workers AI với mẫu `{accountId}` không ghi đè URL gốc). File xuất xóa sạch bí mật, query URL và cờ bảo mật cục bộ; bí mật cũ chỉ được giữ cho provider khớp cùng origin.
 
 ## Hình ảnh thực tế
 
@@ -119,15 +121,18 @@ Thích dùng tab trình duyệt? Cùng trang đó được phục vụ tại `ht
 ### Dùng CLI (không tương tác, `--json`)
 
 ```bash
-agy-byom detect-local --add --sync --json            # find & add local runtimes
+agy-byom presets --json                               # danh sách preset provider
+agy-byom detect-local --add --sync --json            # tìm & thêm runtime cục bộ
 agy-byom add-provider --preset openrouter --api-key-env OPENROUTER_API_KEY \
-  --model anthropic/claude-sonnet-4.5 --sync --json  # secrets via env, not shell history
+  --model anthropic/claude-sonnet-4.5 --sync --json  # bí mật qua env, không lưu lịch sử shell
 agy-byom test-tools --provider openrouter --model anthropic/claude-sonnet-4.5 --json
 agy-byom chatgpt login && agy-byom chatgpt models --add --sync
-agy-byom doctor --json                               # health, sync state, live probes
+agy-byom doctor --json                               # sức khỏe, trạng thái sync, probe trực tiếp
+agy-byom export-config --format json --out config-export.json
+agy-byom import-config --file config-export.json --mode merge --sync
 ```
 
-Các giá trị `--preset` được hỗ trợ: `anthropic`, `openai`, `openai-responses`, `openrouter`, `deepseek`, `groq`, `together`, `fireworks`, `gemini`, `qwen`, `zai`, `kimi`, `kiro`, `ollama`, `lmstudio`, `chatgpt`.
+Chạy `agy-byom presets --json` để xem đầy đủ các preset được hỗ trợ: Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Together, Fireworks, Gemini, Qwen/DashScope, Z.ai, Kimi, Kiro, Ollama, LM Studio, vLLM, llama.cpp, ChatGPT, NVIDIA, Mistral/Codestral, Cerebras, SambaNova, SiliconFlow, Novita, Hugging Face, xAI, MiniMax, OpenCode và Workers AI (dùng `--model` nếu preset chưa có model mặc định, và `--account-id` cho Workers AI).
 
 ## Các lệnh CLI
 
@@ -136,14 +141,16 @@ Mọi lệnh đều có tiền tố `agy-byom`:
 | Lệnh | Chức năng |
 |---|---|
 | `serve` | Chạy gateway loopback (`127.0.0.1:24180`) |
-| `add-provider` / `detect-local [--add] [--sync]` | Thêm provider / quét runtime cục bộ không cần tương tác |
+| `presets [--json]` | Liệt kê các preset provider khả dụng |
+| `add-provider` / `detect-local [--add] [--sync]` | Thêm provider / quét runtime cục bộ không cần tương tác (`--account-id` cho Workers AI) |
+| `export-config` / `import-config` | Xuất cấu hình đã ẩn bí mật (JSON/base64); nhập theo chế độ merge hoặc replace |
 | `test-tools --provider <id>` | Kiểm tra function calling theo đúng định dạng tool của Antigravity |
 | `chatgpt <login\|status\|models\|use\|logout>` | Quản lý tài khoản ChatGPT OAuth, xoay vòng pool và model |
 | `agy [--model ...]` | Phiên `agy` CLI tách biệt, định tuyến qua gateway |
 | `sync-antigravity [--remove] [--unlock-orchestrator]` | Áp dụng hoặc gỡ tích hợp trên App 2.0, IDE và CLI |
 | `status` / `doctor [--json]` / `check-update` | Trạng thái chạy, probe upstream và kiểm tra cập nhật |
 | `install` / `uninstall [--purge]` / `install-plugin` | Quản lý dịch vụ, tích hợp và plugin Studio |
-| `mcp` | MCP server stdio chỉ đọc (`byom_status`, `byom_stats`, `byom_routes`) |
+| `mcp` | MCP server stdio hoàn toàn chỉ đọc (`byom_status`, `byom_stats`, `byom_routes`, `byom_models`) |
 
 ## Tùy chọn dùng BYOM làm Orchestrator
 
@@ -199,11 +206,14 @@ Về báo lỗi (GitHub, email, hoặc qua AI agent của bạn), xem [docs/BUG_
 Cảm ơn tất cả những người đã đóng góp code, chẩn đoán kỹ thuật và báo lỗi:
 
 - [MinhBienK2](https://github.com/MinhBienK2) — hỗ trợ Orchestrator/Executor tùy chọn ([PR #1](https://github.com/minhdevtry/agy-byom/pull/1))
-- [Talya1412](https://github.com/Talya1412) — tùy chọn cấu hình `antigravity.extraOrchestrators` ([PR #3](https://github.com/minhdevtry/agy-byom/pull/3)), mở rộng effort `max`/`ultra` & 979 slot catalog ([PR #13](https://github.com/minhdevtry/agy-byom/pull/13)), và định tuyến riêng theo từng chế độ subagent kèm giao diện Studio ([PR #14](https://github.com/minhdevtry/agy-byom/pull/14))
+- [Talya1412](https://github.com/Talya1412) — tùy chọn cấu hình `antigravity.extraOrchestrators` ([PR #3](https://github.com/minhdevtry/agy-byom/pull/3)), mở rộng effort `max`/`ultra` & 979 slot catalog ([PR #13](https://github.com/minhdevtry/agy-byom/pull/13)), định tuyến riêng theo từng chế độ subagent kèm giao diện Studio ([PR #14](https://github.com/minhdevtry/agy-byom/pull/14)), và bộ preset mở rộng, discovery phân trang, chuyển cấu hình ẩn bí mật, bảng giá/cắt ngữ cảnh, `byom_models` & gia cố Windows ([PR #18](https://github.com/minhdevtry/agy-byom/pull/18))
+- [lorianlee98-spec](https://github.com/lorianlee98-spec) — prefix `developer` cache được cho GPT-6.2 Codex ([PR #17](https://github.com/minhdevtry/agy-byom/pull/17))
 - [monkira99](https://github.com/monkira99) — provider Kiro subscription, đăng nhập, credit và `/studio` trên trình duyệt ([PR #6](https://github.com/minhdevtry/agy-byom/pull/6))
 - [HuyVibeCode](https://github.com/HuyVibeCode) — chẩn đoán lỗi kẹt catalog upstream trên CloudCode ([Issue #4](https://github.com/minhdevtry/agy-byom/issues/4))
 - [DoNguyenHoangNhan](https://github.com/DoNguyenHoangNhan) — định tuyến model Gemini gốc, preset Google AI Studio và chẩn đoán model picker ([Issue #5](https://github.com/minhdevtry/agy-byom/issues/5))
 - [Svarkovsky](https://github.com/Svarkovsky) — chẩn đoán TLS gRPC `voice-rap` và ma trận kiểm thử ([Issue #7](https://github.com/minhdevtry/agy-byom/issues/7))
+- [dangtai111325](https://github.com/dangtai111325) — chẩn đoán lỗi HTTP 400 trên Anthropic Messages khi dùng DeepSeek Executor ([Issue #15](https://github.com/minhdevtry/agy-byom/issues/15))
+- [alcantaraw](https://github.com/alcantaraw) — đề xuất tùy chọn giữ `reasoning_content` (Preserve Thinking) cho OpenAI-compatible ([Issue #16](https://github.com/minhdevtry/agy-byom/issues/16))
 
 ## Tác giả, liên hệ & giấy phép
 

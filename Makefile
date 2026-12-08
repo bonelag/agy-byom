@@ -19,6 +19,8 @@ check:
 	diff -ru plugin internal/plugin/dist
 	go vet ./...
 	node --check plugin/sidecars/byom_studio/main.mjs
+	node --check plugin/sidecars/byom_studio/autostart.mjs
+	node --test tests/studio_autostart_test.mjs
 	bash -n install.sh get.sh
 	bash tests/get_checksum_test.sh
 

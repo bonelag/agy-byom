@@ -14,6 +14,7 @@ When the `agy-byom-telemetry` MCP server is enabled, prefer its read-only tools 
 - `byom_status` — gateway endpoint (`gateway`), uptime, active in-flight count, provider & circuit-breaker health, model summary, Antigravity sync state (`cli`, `hub`, `ide`, `desktopHook`), and an `update` object when a newer release exists
 - `byom_stats` — request totals, cache hit rate, average latency, per-model/account breakdown, and capped recent request metadata
 - `byom_routes` — active tier mappings (`flash`, `flash_lite`, `pro`), background guard, multimodal auto-route, fallback order
+- `byom_models` — paginated configured-model metadata, filterable by provider, capability, or query
 
 ## 2. Non-Interactive CLI for Agents (`--json`)
 
@@ -21,16 +22,20 @@ When shell access is available, all common setup and diagnostics tasks run clean
 
 - **Full diagnostics**: `agy-byom doctor --json` (masks every API key and token)
 - **Auto-detect & add local runtimes** (Ollama, LM Studio, vLLM, llama.cpp): `agy-byom detect-local --add --sync --json`
+- **List provider presets**: `agy-byom presets --json`
 - **Add any cloud provider** (using env var for secret safety):
   `agy-byom add-provider --preset openrouter --api-key-env OPENROUTER_API_KEY --model anthropic/claude-sonnet-4.5 --sync --json`
-  Supported presets: `anthropic`, `openai`, `openai-responses`, `openrouter`, `deepseek`, `groq`, `together`, `fireworks`, `gemini`, `qwen`, `zai`, `kimi`, `kiro`, `ollama`, `lmstudio`, `chatgpt`
+  Presets: `anthropic`, `openai`, `openai-responses`, `openrouter`, `deepseek`, `groq`, `together`, `fireworks`, `gemini`, `qwen`, `dashscope`, `zai`, `kimi`, `kiro`, `ollama`, `lmstudio`, `vllm`, `llamacpp`, `chatgpt`, `nvidia`, `mistral`, `codestral`, `cerebras`, `sambanova`, `siliconflow`, `novita`, `huggingface`, `xai`, `minimax`, `opencode`, `opencode-go`, `workers-ai`. Presets without a default model require `--model`; Workers AI also requires `--account-id`.
+- **Transfer redacted config**: `agy-byom export-config --format json --out config-export.json` and `agy-byom import-config --file config-export.json --mode merge --sync`. Base64 and replace mode are also supported. Credential values are cleared in exports; existing keys and headers are retained only for matching existing providers at the same origin.
 - **Verify tool-calling compatibility**: `agy-byom test-tools --provider <id> --model <modelId> --json`
 - **ChatGPT Subscription OAuth**: `agy-byom chatgpt status --json` / `agy-byom chatgpt models --add --sync --json`
 - **Sync Antigravity (App 2.0 / IDE / CLI)**: `agy-byom sync-antigravity`
 
 ## 3. UI Control Planes
 
-- **BYOM Studio Sidecar** inside Antigravity (App 2.0 / IDE, right pane) — tabs `Models`, `Usage`, `Connect`, `More`, `Advanced`. Model toggles save and apply immediately; `Connect` adds providers, ChatGPT/Kiro sign-in, and local-runtime detection; `Advanced` holds Orchestrator unlocking and the update check.
+- **BYOM Studio Sidecar** inside Antigravity (App 2.0 / IDE, right pane) — tabs `Models`, `Usage`, `Connect`, `More`, `Advanced`. Model toggles save and apply immediately; `Connect` adds providers, ChatGPT/Kiro sign-in, and local-runtime detection. Model settings include system prompt, `compactionEffort`, `preserveReasoning` (opt-in), and per-million-token pricing (`inputPerM`, `outputPerM`, `cacheReadPerM`, `cacheCreatePerM`); `Advanced` offers redacted transfer and opt-in context-trim (`enableContextTrim`, off by default).
+- **Usage accounting** — **Configured Estimated Cost** and **Reference API Equivalent** are separate telemetry estimates, not invoices. Missing pricing does not mean actual cost is zero.
+- **Compaction & Thinking** — compaction stays on your selected primary model with `SkipCache: true` and configurable `compactionEffort`; official `api.anthropic.com` / Claude strips unsigned thinking blocks while compatible non-Claude backends keep them, and GPT-6.2 Codex (`gpt-6.2-astra` / `gpt-6.2-sol`) puts system instructions in a cacheable leading `developer` message.
 - **Browser Studio** — the same page at `http://127.0.0.1:24180/studio` (loopback only), for users who prefer a tab.
 
 ## 4. Update Awareness

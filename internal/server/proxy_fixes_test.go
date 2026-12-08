@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 
 	"agy-byom/internal/auth"
 	"agy-byom/internal/config"
+	"agy-byom/internal/protocol"
 	"agy-byom/internal/router"
 	"agy-byom/internal/telemetry"
 )
@@ -918,5 +920,131 @@ func TestProxyCapsOutputToContextHeadroom(t *testing.T) {
 	}
 	if gotMax != 1892 {
 		t.Fatalf("upstream max_tokens = %v, want 1892 (context headroom)", gotMax)
+	}
+}
+
+func TestProxyCompactionIgnoresExplicitEffortAndSkipsCache(t *testing.T) {
+	payloads := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		payloads <- string(body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}`)
+	}))
+	defer upstream.Close()
+	srv := geminiProxyTestServer(t, "anthropic-messages", upstream.URL, config.ModelConfig{
+		ID: "compact-model", Alias: "compact-model", Enabled: true, Reasoning: true,
+		ContextWindow: 100000, MaxTokens: 8192, DefaultMaxOut: 8192,
+		Thinking: config.ThinkingConfig{Mode: "anthropic-adaptive", DefaultLevel: "high"},
+	})
+	cfg := srv.store.Get()
+	cfg.Routing.BackgroundGuard = false
+	cfg.Routing.CompactionEffort = "low"
+	cfg.Routing.PromptCacheControl = true
+	if err := srv.store.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	prompt := "Your main task now is to generate a continuation summary of this session. Another agent will read ONLY this summary to continue the work. " + strings.Repeat("history ", 3000) + " 1. Outstanding User Requests 2. User Knowledge 3. Work Accomplished 4. Model Knowledge 5. Files and Code 6. Current Work and Next Steps Do not call any tools. You must respond directly with the summary without calling any tools or attempting further investigation."
+	body, _ := json.Marshal(protocol.GeminiRequest{SystemInstruction: &protocol.GeminiContent{Parts: []protocol.GeminiPart{{Text: "system"}}}, Contents: []protocol.GeminiContent{{Role: "user", Parts: []protocol.GeminiPart{{Text: prompt}}}}})
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/compact-model@high:generateContent", strings.NewReader(string(body))))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	payload := <-payloads
+	if !strings.Contains(payload, `"effort":"low"`) || strings.Contains(payload, "cache_control") {
+		t.Fatalf("compaction did not use low effort or skip prompt cache: %s", payload[:min(len(payload), 500)])
+	}
+}
+
+func TestProxyDeepSeekAnthropicThinkingLoopAndCrossModelHandoff(t *testing.T) {
+	var seenPayloads []map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		seenPayloads = append(seenPayloads, body)
+		msgs, _ := body["messages"].([]any)
+		assistant, _ := msgs[1].(map[string]any)
+		blocks, _ := assistant["content"].([]any)
+		if len(blocks) == 0 {
+			http.Error(w, `{"error":{"message":"missing blocks"}}`, http.StatusBadRequest)
+			return
+		}
+		first, _ := blocks[0].(map[string]any)
+		if first["type"] != "thinking" || strings.TrimSpace(fmt.Sprint(first["thinking"])) == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"The content[].thinking in the thinking mode must be passed back to the API."}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_ok","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}`)
+	}))
+	defer upstream.Close()
+
+	srv := geminiProxyTestServer(t, "anthropic-messages", upstream.URL, config.ModelConfig{
+		ID: "deepseek-v4.1-flash", Alias: "deepseek", Enabled: true, Reasoning: true, SupportsTools: true,
+		ContextWindow: 128000, MaxTokens: 8192, DefaultMaxOut: 8192,
+		Thinking: config.ThinkingConfig{Mode: "anthropic-adaptive", DefaultLevel: "high"},
+	})
+	reqBody, _ := json.Marshal(map[string]any{
+		"tools": []any{map[string]any{"functionDeclarations": []any{map[string]any{"name": "ls", "parameters": map[string]any{"type": "object"}}}}},
+		"contents": []any{
+			map[string]any{"role": "user", "parts": []any{map[string]any{"text": "check repo"}}},
+			map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"id": "call_1", "name": "ls", "args": map[string]any{}}}}},
+			map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"id": "call_1", "name": "ls", "response": map[string]any{"ok": true}}}}},
+		},
+	})
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/deepseek:generateContent", strings.NewReader(string(reqBody))))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s payloads=%+v", rec.Code, rec.Body.String(), seenPayloads)
+	}
+}
+
+func TestProxyOpenAIPreserveReasoningOptIn(t *testing.T) {
+	var seenBodies []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		seenBodies = append(seenBodies, string(b))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chat_1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer upstream.Close()
+
+	srv := geminiProxyTestServer(t, "openai-compatible", upstream.URL,
+		config.ModelConfig{ID: "strict", Alias: "strict", Enabled: true, PreserveReasoning: false},
+	)
+	cfg := srv.store.Get()
+	cfg.Providers[0].Models = append(cfg.Providers[0].Models, config.ModelConfig{
+		ID: "qwen4", Alias: "qwen4", Enabled: true, PreserveReasoning: true,
+	})
+	if err := srv.store.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"contents": []any{
+			map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hi"}}},
+			map[string]any{"role": "model", "parts": []any{
+				map[string]any{"text": "inner step", "thought": true},
+				map[string]any{"text": "answer 1"},
+			}},
+			map[string]any{"role": "user", "parts": []any{map[string]any{"text": "follow up"}}},
+		},
+	})
+	for _, tc := range []struct {
+		alias string
+		want  bool
+	}{{"strict", false}, {"qwen4", true}} {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/"+tc.alias+":generateContent", strings.NewReader(string(payload))))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", tc.alias, rec.Code, rec.Body.String())
+		}
+		got := strings.Contains(seenBodies[len(seenBodies)-1], `"reasoning_content":"inner step"`)
+		if got != tc.want {
+			t.Fatalf("%s reasoning_content present=%t, want %t body=%s", tc.alias, got, tc.want, seenBodies[len(seenBodies)-1])
+		}
 	}
 }

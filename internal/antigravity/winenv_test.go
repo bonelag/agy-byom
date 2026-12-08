@@ -1,6 +1,8 @@
 package antigravity
 
 import (
+	"errors"
+	"reflect"
 	"testing"
 )
 
@@ -8,7 +10,6 @@ func TestWindowsUserEnvInstallPreservesCustomAPIKeyAndCleansUp(t *testing.T) {
 	store := newMemWindowsEnvStore()
 	t.Cleanup(setWindowsEnvStoreForTest(store))
 
-	// First install sets URLs + local GEMINI_API_KEY + marker and broadcasts once.
 	changed, err := installWindowsUserEnv("http://127.0.0.1:24180")
 	if err != nil {
 		t.Fatalf("installWindowsUserEnv: %v", err)
@@ -19,57 +20,160 @@ func TestWindowsUserEnvInstallPreservesCustomAPIKeyAndCleansUp(t *testing.T) {
 	for _, k := range winEnvURLKeys {
 		got, ok, _ := store.Get(k)
 		if !ok || got != "http://127.0.0.1:24180" {
-			t.Errorf("%s = %q (ok=%v), want http://127.0.0.1:24180", k, got, ok)
+			t.Errorf("%s = %q (ok=%v), want gateway endpoint", k, got, ok)
 		}
 	}
 	if key, ok, _ := store.Get("GEMINI_API_KEY"); !ok || key != winLocalAPIKey {
-		t.Errorf("GEMINI_API_KEY = %q (ok=%v), want %q", key, ok, winLocalAPIKey)
+		t.Errorf("expected local GEMINI_API_KEY")
 	}
 	if !isWindowsUserEnvInstalled() {
 		t.Error("expected isWindowsUserEnvInstalled=true")
 	}
 
-	// Second identical install is a no-op with no extra broadcast.
 	changed, err = installWindowsUserEnv("http://127.0.0.1:24180")
-	if err != nil {
-		t.Fatalf("second installWindowsUserEnv: %v", err)
+	if err != nil || changed || store.broadcasts != 1 {
+		t.Fatalf("expected no-op second install; changed=%v broadcasts=%d err=%v", changed, store.broadcasts, err)
 	}
-	if changed || store.broadcasts != 1 {
-		t.Fatalf("expected no-op second install; got changed=%v broadcasts=%d", changed, store.broadcasts)
-	}
-
-	// Removal deletes owned keys + agy-byom-local API key and broadcasts.
 	changed, err = removeWindowsUserEnv()
-	if err != nil {
-		t.Fatalf("removeWindowsUserEnv: %v", err)
+	if err != nil || !changed || store.broadcasts != 2 {
+		t.Fatalf("expected changed removal; changed=%v broadcasts=%d err=%v", changed, store.broadcasts, err)
 	}
-	if !changed || store.broadcasts != 2 {
-		t.Fatalf("expected changed=true, broadcasts=2; got changed=%v broadcasts=%d", changed, store.broadcasts)
+	if len(store.vals) != 0 || isWindowsUserEnvInstalled() {
+		t.Fatal("owned settings remain after removal")
 	}
-	if isWindowsUserEnvInstalled() {
-		t.Error("expected isWindowsUserEnvInstalled=false after remove")
-	}
-	if _, ok, _ := store.Get("GEMINI_API_KEY"); ok {
-		t.Error("expected agy-byom-local GEMINI_API_KEY to be removed")
-	}
+}
 
-	// Pre-existing user GEMINI_API_KEY and non-gateway URL must be preserved.
-	_ = store.Set("GEMINI_API_KEY", "AIza-user-real-key")
-	changed, err = installWindowsUserEnv("http://127.0.0.1:24189")
-	if err != nil || !changed {
-		t.Fatalf("install with custom key: changed=%v err=%v", changed, err)
+func TestWindowsUserEnvPreservesCustomEndpoints(t *testing.T) {
+	for _, custom := range []string{"https://custom.example.com", "http://127.0.0.1:9999", "http://[::1]:9999", "http://127.0.0.1:24180"} {
+		t.Run(custom, func(t *testing.T) {
+			store := newMemWindowsEnvStore()
+			t.Cleanup(setWindowsEnvStoreForTest(store))
+			for _, key := range winEnvURLKeys {
+				_ = store.Set(key, custom)
+			}
+			_ = store.Set("GEMINI_API_KEY", "user-test-key")
+			if _, err := installWindowsUserEnv("http://127.0.0.1:24189"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := removeWindowsUserEnv(); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range winEnvURLKeys {
+				if got, ok, _ := store.Get(key); !ok || got != custom {
+					t.Errorf("custom %s modified: %q, exists=%v", key, got, ok)
+				}
+			}
+			if got, ok, _ := store.Get("GEMINI_API_KEY"); !ok || got != "user-test-key" {
+				t.Error("custom API key modified")
+			}
+		})
 	}
-	if key, _, _ := store.Get("GEMINI_API_KEY"); key != "AIza-user-real-key" {
-		t.Fatalf("user GEMINI_API_KEY overwritten: %q", key)
+}
+
+func TestWindowsUserEnvRemovalRequiresValidOwnership(t *testing.T) {
+	for _, marker := range []string{"", "https://custom.example.com", "http://127.0.0.1:9999/path", "http://127.0.0.1", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:9999?", "http://127.0.0.1:9999#fragment"} {
+		t.Run(marker, func(t *testing.T) {
+			store := newMemWindowsEnvStore()
+			t.Cleanup(setWindowsEnvStoreForTest(store))
+			if marker != "" {
+				_ = store.Set(winEnvMarkerKey, marker)
+			}
+			for _, key := range winEnvURLKeys {
+				value := marker
+				if value == "" {
+					value = "http://127.0.0.1:9999"
+				}
+				_ = store.Set(key, value)
+			}
+			_ = store.Set("GEMINI_API_KEY", winLocalAPIKey)
+			if _, err := removeWindowsUserEnv(); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range append(append([]string{}, winEnvURLKeys...), "GEMINI_API_KEY") {
+				if _, ok, _ := store.Get(key); !ok {
+					t.Errorf("unowned %s deleted", key)
+				}
+			}
+		})
 	}
-	_ = store.Set("CLOUD_CODE_URL", "https://custom.example.com")
-	if _, err := removeWindowsUserEnv(); err != nil {
-		t.Fatalf("remove with custom key: %v", err)
+}
+
+func TestWindowsUserEnvOwnedEndpointMove(t *testing.T) {
+	for _, base := range []string{"http://127.0.0.1:24180", "http://[::1]:24180", "http://localhost:24180"} {
+		t.Run(base, func(t *testing.T) {
+			store := newMemWindowsEnvStore()
+			t.Cleanup(setWindowsEnvStoreForTest(store))
+			if _, err := installWindowsUserEnv(base); err != nil {
+				t.Fatal(err)
+			}
+			_ = store.Set("CLOUD_CODE_URL", "http://127.0.0.1:9999")
+			const next = "http://127.0.0.1:24189"
+			if _, err := installWindowsUserEnv(next); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range winEnvURLKeys[1:] {
+				if got, _, _ := store.Get(key); got != next {
+					t.Errorf("owned %s did not follow port move: %q", key, got)
+				}
+			}
+			if _, err := removeWindowsUserEnv(); err != nil {
+				t.Fatal(err)
+			}
+			if got, ok, _ := store.Get("CLOUD_CODE_URL"); !ok || got != "http://127.0.0.1:9999" {
+				t.Fatal("unrelated loopback endpoint modified")
+			}
+			if len(store.vals) != 1 {
+				t.Fatal("owned settings remain after port-move cleanup")
+			}
+		})
 	}
-	if key, ok, _ := store.Get("GEMINI_API_KEY"); !ok || key != "AIza-user-real-key" {
-		t.Fatalf("user GEMINI_API_KEY was deleted: %q (ok=%v)", key, ok)
+}
+
+type failingReadWindowsEnvStore struct {
+	*memWindowsEnvStore
+	key string
+	err error
+}
+
+func (s failingReadWindowsEnvStore) Get(key string) (string, bool, error) {
+	if key == s.key {
+		return "", false, s.err
 	}
-	if url, ok, _ := store.Get("CLOUD_CODE_URL"); !ok || url != "https://custom.example.com" {
-		t.Fatalf("non-gateway CLOUD_CODE_URL was deleted: %q (ok=%v)", url, ok)
+	return s.memWindowsEnvStore.Get(key)
+}
+
+func TestWindowsUserEnvReadErrorsDoNotMutate(t *testing.T) {
+	for _, key := range append(append([]string{}, winEnvURLKeys...), "GEMINI_API_KEY", winEnvMarkerKey) {
+		for _, remove := range []bool{false, true} {
+			name := key + "/install"
+			if remove {
+				name = key + "/remove"
+			}
+			t.Run(name, func(t *testing.T) {
+				store := newMemWindowsEnvStore()
+				const old = "http://127.0.0.1:24180"
+				for _, urlKey := range winEnvURLKeys {
+					_ = store.Set(urlKey, old)
+				}
+				_ = store.Set(winEnvMarkerKey, old)
+				_ = store.Set("GEMINI_API_KEY", winLocalAPIKey)
+				before := make(map[string]string)
+				for key, value := range store.vals {
+					before[key] = value
+				}
+				wantErr := errors.New("registry read failed")
+				t.Cleanup(setWindowsEnvStoreForTest(failingReadWindowsEnvStore{store, key, wantErr}))
+				var changed bool
+				var err error
+				if remove {
+					changed, err = removeWindowsUserEnv()
+				} else {
+					changed, err = installWindowsUserEnv("http://127.0.0.1:24189")
+				}
+				if !errors.Is(err, wantErr) || changed || store.broadcasts != 0 || !reflect.DeepEqual(before, store.vals) {
+					t.Fatalf("read failure mutated store: changed=%v err=%v broadcasts=%d", changed, err, store.broadcasts)
+				}
+			})
+		}
 	}
 }

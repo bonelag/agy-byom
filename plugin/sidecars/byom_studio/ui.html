@@ -1492,9 +1492,10 @@
           <div class="ks" id="k-ttft">TTFT: —</div>
         </div>
         <div class="kpi-cell">
-          <div class="kl">Estimated API value</div>
+          <div class="kl">Reference API equiv.</div>
           <div class="kv" id="k-save">$0.00</div>
           <div class="ks" id="k-csave">Cache saved $0.00</div>
+          <div class="ks" id="k-est-cost">Est. cost $0.00 (configured pricing)</div>
         </div>
       </div>
 
@@ -1688,6 +1689,11 @@
               <select id="rt-bg-effort"><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option></select>
             </div>
           </div>
+          <div class="grid-1" style="margin-top:8px;">
+            <div class="field"><label for="rt-compaction-effort">Compaction effort override</label>
+              <select id="rt-compaction-effort"><option value="">Default (global/background)</option><option value="off">off</option><option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select>
+            </div>
+          </div>
           <div class="divider"></div>
           <div class="toggle-row">
             <div><div class="toggle-label">Multimodal auto-route</div><div class="mut">Promote image or video requests to a capable model</div></div>
@@ -1778,6 +1784,29 @@
       </div>
 
       <div class="card">
+        <div class="ch"><span class="ch-title">Context &amp; catalog behavior</span></div>
+        <div class="toggle-row">
+          <div><div class="toggle-label">Enable automatic context trimming (opt-in)</div><div class="mut">Trim older turns to fit context window when enabled; off by default to preserve prompt caches.</div></div>
+          <label class="switch"><input type="checkbox" id="agy-enable-trim" aria-label="Enable automatic context trimming" /><span class="switch-track" aria-hidden="true"></span></label>
+        </div>
+      </div>
+
+      <div class="card" id="transfer-card">
+        <div class="ch"><span class="ch-title">Redacted configuration transfer</span></div>
+        <div class="mut" style="margin-bottom:8px;">Credential values are cleared in exports. Existing secrets are preserved only when importing matching providers at the same origin.</div>
+        <div class="grid-2">
+          <div class="field"><label for="transfer-format">Export format</label><select id="transfer-format"><option value="json">JSON</option><option value="base64">Base64</option></select></div>
+          <div class="field"><label for="transfer-mode">Import mode</label><select id="transfer-mode"><option value="merge">Merge</option><option value="replace">Replace</option></select></div>
+        </div>
+        <div class="field" style="margin-top:8px;"><label for="transfer-data">Configuration data</label><textarea id="transfer-data" rows="6"></textarea></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+          <button type="button" class="btn btn-sm" id="btn-export-config">Export</button>
+          <button type="button" class="btn btn-sm" id="btn-copy-transfer">Copy</button>
+          <button type="button" class="btn btn-sm" id="btn-import-config">Import &amp; Apply</button>
+        </div>
+      </div>
+
+      <div class="card">
         <div class="ch">
           <span class="ch-title">Version &amp; updates</span>
           <button type="button" class="btn btn-sm" id="btn-check-update">Check for updates</button>
@@ -1811,6 +1840,8 @@ const state = {
   chartRange: 'hourly',
   overview: null,
   config: null,
+  presets: null,
+  lastPresetsSig: '',
   offline: false,
   offlineError: '',
   dirty: false,
@@ -2037,14 +2068,16 @@ async function loadAll(preserveDraft = false) {
   const startedLoadSeq = ++state.loadSeq;
   try {
     const skipConfig = (preserveDraft && (state.dirty || state.savingConfig)) && !!state.config;
-    const [ov, cfgRes] = await Promise.all([
+    const [ov, cfgRes, presetsRes] = await Promise.all([
       api('/api/overview', 'GET'),
       skipConfig ? Promise.resolve(null) : api('/api/config', 'GET'),
+      api('/api/presets', 'GET').catch(() => null),
     ]);
     if (startedLoadSeq <= state.lastLoadSettledSeq) return;
     state.lastLoadSettledSeq = startedLoadSeq;
     state.offline = false;
     state.offlineError = '';
+    if (presetsRes?.presets) state.presets = presetsRes.presets;
     const writeStillCurrent = startedWriteSeq === state.configWriteSeq;
     const draftChanged = startedDraftSeq !== state.draftSeq;
     if (writeStillCurrent) state.overview = ov;
@@ -2330,8 +2363,22 @@ function bindTablistKeys(containerSelector, itemSelector, onSelect) {
 }
 
 /* ---------- Render Coordinator ---------- */
+function renderPresetOptions() {
+  const select = $('#preset-select');
+  if (!select || !state.presets) return;
+  const keys = Object.keys(state.presets).sort();
+  if (!keys.length) return;
+  const sig = JSON.stringify(state.presets);
+  if (sig === state.lastPresetsSig) return;
+  const selected = select.value;
+  select.innerHTML = keys.map((key) => '<option value="' + esc(key) + '">' + esc(state.presets[key].name || key) + '</option>').join('');
+  if (keys.includes(selected)) select.value = selected;
+  state.lastPresetsSig = sig;
+}
+
 function renderAll(isBackgroundPoll = false) {
   renderHeaderAndAlerts();
+  renderPresetOptions();
   if (!state.overview) return;
   const ov = state.overview;
   const ep = (ov.endpoint || '').replace(/^https?:\/\//, '') || '127.0.0.1:24180';
@@ -2365,9 +2412,11 @@ function renderAll(isBackgroundPoll = false) {
       renderProviders();
     }
 
+    const activeEl = document.activeElement;
     const formBusy = isBackgroundPoll && (
-      $('#sub-routing')?.contains(document.activeElement) ||
-      $('#sub-integration')?.contains(document.activeElement)
+      $('#sub-routing')?.contains(activeEl) ||
+      $('#sub-integration')?.contains(activeEl) ||
+      ($('#panel-advanced')?.contains(activeEl) && !$('#transfer-card')?.contains(activeEl))
     );
     const formSig = JSON.stringify({
       r: state.config.routing,
@@ -2375,7 +2424,7 @@ function renderAll(isBackgroundPoll = false) {
       s: state.config.server,
       a: state.config.antigravity,
       p: (state.config.providers || []).map((p) => [p.id, p.name, p.enabled, p.api, p.auth, p.accountId, p.baseUrl,
-        (p.models || []).map((m) => [m.id, m.name, m.enabled, m.inputs, m.reasoning, m.thinking])]),
+        (p.models || []).map((m) => [m.id, m.name, m.enabled, m.inputs, m.reasoning, m.thinking, m.preserveReasoning, m.compactionEffort, m.systemPrompt, m.pricing])]),
     });
     if (!formBusy && (!isBackgroundPoll || formSig !== state.lastFormSig)) {
       state.lastFormSig = formSig;
@@ -3009,7 +3058,7 @@ function renderProviderUsageCards() {
   host.innerHTML = ordered.map(({ id, cfg }) => {
     const ps = statsMap[id] || {
       providerId: id, requests: 0, errors: 0, inputTokens: 0, outputTokens: 0,
-      cacheReadTokens: 0, cacheCreateTokens: 0, cacheHitRatePct: 0, avgLatencyMs: 0, avgTtftMs: 0, equivUsd: 0, cacheSavedUsd: 0,
+      cacheReadTokens: 0, cacheCreateTokens: 0, cacheHitRatePct: 0, avgLatencyMs: 0, avgTtftMs: 0, equivUsd: 0, cacheSavedUsd: 0, estimatedCostUsd: 0,
     };
     const h = healthMap[id];
     const isOAuth = cfg?.auth === 'chatgpt-oauth' || id === 'chatgpt-sub';
@@ -3094,6 +3143,7 @@ function renderProviderUsageCards() {
         '</span>'
       : '';
 
+    const psEst = Number(ps.estimatedCostUsd || 0);
     return '<details class="usage-prov" data-pid="' + esc(id) + '"' + (isOpen ? ' open' : '') + '>' +
       '<summary>' +
         '<span class="usage-prov-chev" aria-hidden="true"></span>' +
@@ -3116,7 +3166,7 @@ function renderProviderUsageCards() {
           '<div class="usage-mini"><div class="usage-mini-k">Requests</div><div class="usage-mini-v">' + fmt(ps.requests) + '</div><div class="usage-mini-s">' + Number(ps.errors || 0) + ' err (' + errRate + '%)</div></div>' +
           '<div class="usage-mini"><div class="usage-mini-k">Tokens</div><div class="usage-mini-v">' + fmt(totalTok) + '</div><div class="usage-mini-s">In ' + fmt(ps.inputTokens) + ' · Out ' + fmt(ps.outputTokens) + '</div></div>' +
           '<div class="usage-mini"><div class="usage-mini-k">Prompt cache</div><div class="usage-mini-v">' + (cacheUnknown ? 'n/a' : cachePct.toFixed(1) + '%') + '</div><div class="usage-mini-s">' + (cacheUnknown ? 'not reported by provider' : fmt(ps.cacheReadTokens) + ' cached') + '</div></div>' +
-          '<div class="usage-mini"><div class="usage-mini-k">Latency / Value</div><div class="usage-mini-v">' + (Number(ps.avgLatencyMs) ? Number(ps.avgLatencyMs) + 'ms' : '—') + '</div><div class="usage-mini-s">~$' + Number(ps.equivUsd || 0).toFixed(2) + (Number(ps.avgTtftMs) ? ' · TTFT ' + Number(ps.avgTtftMs) + 'ms' : '') + '</div></div>' +
+          '<div class="usage-mini"><div class="usage-mini-k">Latency / Value</div><div class="usage-mini-v">' + (Number(ps.avgLatencyMs) ? Number(ps.avgLatencyMs) + 'ms' : '—') + '</div><div class="usage-mini-s">Ref ~$' + Number(ps.equivUsd || 0).toFixed(2) + (psEst > 0 ? ' · Est $' + psEst.toFixed(psEst < 0.01 ? 4 : 2) : '') + (Number(ps.avgTtftMs) ? ' · TTFT ' + Number(ps.avgTtftMs) + 'ms' : '') + '</div></div>' +
         '</div>' +
         (isOAuth ? renderChatGPTQuotaSection(id) : '') +
         (cfg?.api === 'kiro' ? renderKiroQuotaSection() : '') +
@@ -3178,6 +3228,8 @@ function renderUsage() {
   const sav = sum.savings || {};
   $('#k-save').textContent = '$' + Number(sav.totalEquivUsd || 0).toFixed(2);
   $('#k-csave').textContent = 'Cache saved $' + Number(sav.cacheSavedUsd || 0).toFixed(2);
+  const est = Number(sum.estimatedCostUsd || 0);
+  $('#k-est-cost').textContent = 'Est. cost $' + est.toFixed(est > 0 && est < 0.01 ? 4 : 2) + ' (configured pricing)';
 
   const ctx = sum.latestContext;
   if (ctx) {
@@ -3299,6 +3351,8 @@ function renderProviders() {
             '<div class="field"><label>Display name</label><input type="text" class="p-name" value="' + esc(p.name) + '" /></div>' +
             '<div class="field"><label>Base URL</label><input type="text" class="p-url" value="' + esc(p.baseUrl) + '" /></div>' +
             '<div class="field span-2"><label>API key (leave masked value to keep)</label><input type="password" class="p-key" value="' + esc(p.apiKey || '') + '" placeholder="' + (isOAuth ? 'Managed by ChatGPT OAuth' : (p.api === 'kiro' ? 'Optional Kiro API key (ksk_…)' : 'Enter API key…')) + '" autocomplete="off" /></div>' +
+            (!isOAuth && (String(p.baseUrl || '').includes('{accountId}') || Boolean(p.accountId) || String(p.id || '').startsWith('workers-ai') || Boolean(state.presets?.[p.id]?.requiresAccountId))
+              ? '<div class="field span-2"><label>Account ID (replaces <code>{accountId}</code>)</label><input type="text" class="p-account-id" value="' + esc(p.accountId || '') + '" placeholder="Account ID" /></div>' : '') +
           '</div>' +
           '<details class="disclosure p-adv-details"' + (advOpen ? ' open' : '') + '>' +
             '<summary>' + esc(advSummary) + '</summary>' +
@@ -3418,11 +3472,22 @@ function renderModelRow(p, m, mi) {
           '<div class="field"><label>Budget tokens (if enabled)</label><input type="number" class="m-budget" value="' + (Number(m.thinking?.budgetTokens) || 0) + '" /></div>' +
         '</div>' +
         '<div class="field" style="margin-top:8px;"><label>Supported efforts (comma-separated)</label><input type="text" class="m-efforts" value="' + esc((m.thinking?.efforts || []).join(', ')) + '" /></div>' +
+        '<div class="field" style="margin-top:8px;"><label>System prompt</label><textarea class="m-system-prompt" rows="3">' + esc(m.systemPrompt || '') + '</textarea></div>' +
+        '<div class="grid-2">' +
+          '<div class="field"><label>Compaction effort</label><select class="m-compaction-effort">' +
+            ['', 'off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'].map((effort) => '<option value="' + effort + '" ' + ((m.compactionEffort || '') === effort ? 'selected' : '') + '>' + (effort || 'Default') + '</option>').join('') +
+          '</select></div>' +
+          '<div class="field"><label>Input price / 1M tokens (USD)</label><input type="number" class="m-price-in" min="0" step="any" value="' + esc(m.pricing?.inputPerM ?? '') + '" /></div>' +
+          '<div class="field"><label>Output price / 1M tokens (USD)</label><input type="number" class="m-price-out" min="0" step="any" value="' + esc(m.pricing?.outputPerM ?? '') + '" /></div>' +
+          '<div class="field"><label>Cache-read price / 1M tokens (USD)</label><input type="number" class="m-price-cache" min="0" step="any" value="' + esc(m.pricing?.cacheReadPerM ?? '') + '" /></div>' +
+          '<div class="field"><label>Cache-write price / 1M tokens (USD)</label><input type="number" class="m-price-cache-create" min="0" step="any" value="' + esc(m.pricing?.cacheCreatePerM ?? '') + '" /></div>' +
+        '</div>' +
         '<div class="pills">' +
           '<label class="pill-chk"><input type="checkbox" class="m-in-text" ' + ((m.inputs || ['text']).includes('text') ? 'checked' : '') + ' /> Text</label>' +
           '<label class="pill-chk"><input type="checkbox" class="m-in-img" ' + ((m.inputs || []).includes('image') ? 'checked' : '') + ' /> Image</label>' +
           '<label class="pill-chk"><input type="checkbox" class="m-in-vid" ' + ((m.inputs || []).includes('video') ? 'checked' : '') + ' /> Video</label>' +
           '<label class="pill-chk"><input type="checkbox" class="m-tools" ' + (m.supportsTools !== false ? 'checked' : '') + ' /> Tools</label>' +
+          '<label class="pill-chk"><input type="checkbox" class="m-preserve-reasoning" ' + (m.preserveReasoning ? 'checked' : '') + ' /> Preserve reasoning_content</label>' +
           '<label class="pill-chk"><input type="checkbox" class="m-role-orch" ' + (!m.roles?.length || m.roles.includes('orchestrator') ? 'checked' : '') + ' /> Orchestrator</label>' +
           '<label class="pill-chk"><input type="checkbox" class="m-role-exec" ' + (!m.roles?.length || m.roles.includes('executor') ? 'checked' : '') + ' /> Executor</label>' +
         '</div>' +
@@ -3484,7 +3549,9 @@ function bindProviderEvents() {
         p.auth = body.querySelector('.p-auth').value;
         p.apiKey = body.querySelector('.p-key').value.trim();
         const acctSel = body.querySelector('.p-account');
+        const acctInput = body.querySelector('.p-account-id');
         if (acctSel) p.accountId = acctSel.value;
+        else if (acctInput) p.accountId = acctInput.value.trim();
 
         const hdrs = {};
         body.querySelectorAll('.hdr-row').forEach((hr) => {
@@ -3526,6 +3593,17 @@ function bindProviderEvents() {
       if (box.querySelector('.m-in-vid').checked) ins.push('video');
       m.inputs = ins.length ? ins : ['text'];
       m.supportsTools = box.querySelector('.m-tools').checked;
+      m.preserveReasoning = !!box.querySelector('.m-preserve-reasoning')?.checked;
+      m.systemPrompt = box.querySelector('.m-system-prompt').value;
+      m.compactionEffort = box.querySelector('.m-compaction-effort').value;
+      const prices = ['.m-price-in', '.m-price-out', '.m-price-cache', '.m-price-cache-create'].map((selector) => box.querySelector(selector)?.value.trim() ?? '');
+      if (prices.every((value) => value === '')) delete m.pricing;
+      else m.pricing = {
+        inputPerM: Number(prices[0]) || 0,
+        outputPerM: Number(prices[1]) || 0,
+        cacheReadPerM: Number(prices[2]) || 0,
+        ...(prices[3] !== '' ? { cacheCreatePerM: Number(prices[3]) || 0 } : {}),
+      };
       const rOrch = box.querySelector('.m-role-orch')?.checked ?? true;
       const rExec = box.querySelector('.m-role-exec')?.checked ?? true;
       if (rOrch && rExec) m.roles = [];
@@ -3573,7 +3651,7 @@ function bindProviderEvents() {
       }
       const advBox = item.querySelector('.model-adv');
       if (advBox) {
-        advBox.querySelectorAll('input, select').forEach((el) => {
+        advBox.querySelectorAll('input, select, textarea').forEach((el) => {
           el.addEventListener('change', () => syncModelAdv(advBox));
           el.addEventListener('input', () => syncModelAdv(advBox));
         });
@@ -3668,7 +3746,7 @@ function bindProviderEvents() {
       if (!id) { toast('Enter a model ID first.', 'err'); return; }
       p.models = p.models || [];
       if (p.models.some((m) => m.id === id)) { toast('Model ' + id + ' already exists.', 'err'); return; }
-      const isReasoning = p.api === 'anthropic-messages' || p.api === 'openai-responses';
+      const isReasoning = p.api === 'anthropic-messages' || p.api === 'openai-responses' || p.api === 'kiro';
       p.models.push({
         id, alias: uniqueAlias(id), name: id, enabled: true,
         inputs: ['text'], reasoning: isReasoning,
@@ -3700,7 +3778,8 @@ function bindProviderEvents() {
           inputs: (dm.inputs && dm.inputs.length) ? dm.inputs : ['text'],
           reasoning: modelReasoning,
           thinking: { mode: modelReasoning ? 'anthropic-adaptive' : 'off', efforts, defaultLevel: dm.defaultEffort || 'high' },
-          contextWindow: dm.contextWindow || (isGeminiModel ? 1000000 : 128000), maxTokens: dm.maxTokens || (isGeminiModel ? 65536 : 16384), defaultMaxOut: Math.min(dm.maxTokens || (isGeminiModel ? 16384 : 8192), 16384), supportsTools: true,
+          contextWindow: dm.contextWindow || (isGeminiModel ? 1000000 : 128000), maxTokens: dm.maxTokens || (isGeminiModel ? 65536 : 16384), defaultMaxOut: Math.min(dm.maxTokens || (isGeminiModel ? 16384 : 8192), 16384), supportsTools: dm.supportsTools !== false,
+          ...(dm.pricing ? { pricing: { ...dm.pricing } } : {}),
         });
         return true;
       };
@@ -3882,6 +3961,7 @@ function renderRoutingForm() {
 
   $('#rt-bg-guard').checked = !!rt.backgroundGuard;
   $('#rt-bg-effort').value = rt.backgroundEffort || 'minimal';
+  $('#rt-compaction-effort').value = rt.compactionEffort || '';
   $('#rt-mm-route').checked = !!rt.multimodalAutoRoute;
   $('#rt-fallback-enabled').checked = !!rt.fallbackEnabled;
   $('#rt-fallback-order').value = (rt.fallbackOrder || []).join('\n');
@@ -3899,6 +3979,7 @@ function renderRoutingForm() {
   $('#agy-prefix').value = agy.modelPrefix || '';
   $('#agy-ide-settings-path').value = agy.ideSettingsPath || '';
   $('#agy-unlock-orch').checked = !!agy.unlockOrchestrator;
+  $('#agy-enable-trim').checked = !!agy.enableContextTrim;
   renderSubagentRoutingForm(rt);
   state.routingFormRendered = true;
 }
@@ -4051,9 +4132,9 @@ function validateSubagentEffortSelections() {
 function captureRoutingFormValues() {
   const values = {};
   const activeId = document.activeElement?.id || '';
-  ['#sub-routing', '#sub-integration'].forEach((selector) => {
+  ['#sub-routing', '#sub-integration', '#panel-advanced'].forEach((selector) => {
     $(selector)?.querySelectorAll('input, select, textarea').forEach((el) => {
-      if (!el.id) return;
+      if (!el.id || el.closest?.('#transfer-card')) return;
       values[el.id] = el.type === 'checkbox' ? { checked: el.checked } : { value: el.value };
     });
   });
@@ -4102,6 +4183,7 @@ function collectRoutingAndSync() {
   rt.backgroundGuard = $('#rt-bg-guard').checked;
   rt.backgroundModel = $('#rt-bg-model').value;
   rt.backgroundEffort = $('#rt-bg-effort').value;
+  rt.compactionEffort = $('#rt-compaction-effort').value;
   rt.multimodalAutoRoute = $('#rt-mm-route').checked;
   rt.multimodalModel = $('#rt-mm-model').value;
   rt.fallbackEnabled = $('#rt-fallback-enabled').checked;
@@ -4130,6 +4212,7 @@ function collectRoutingAndSync() {
   state.config.antigravity.modelPrefix = $('#agy-prefix').value.trim();
   state.config.antigravity.ideSettingsPath = $('#agy-ide-settings-path').value.trim();
   state.config.antigravity.unlockOrchestrator = $('#agy-unlock-orch').checked;
+  state.config.antigravity.enableContextTrim = $('#agy-enable-trim').checked;
 }
 
 /* ---------- Activity (Feed) ---------- */
@@ -4208,6 +4291,89 @@ function renderIntegration() {
     (ide.installed ? '<div class="mut">IDE: <code>' + esc(ide.settingsPath || '—') + '</code>' + (ide.backupExists ? ' · .agy-byom.bak present' : '') + (ide.note ? ' · ' + esc(ide.note) : '') + '</div>' : '') +
     '<div class="mut" style="margin-top:6px;">Native Google, Claude, and GPT models stay untouched; only BYOM entries are appended. If newly synced models do not appear, restart Antigravity.</div>';
   $('#agy-snippet').textContent = JSON.stringify({ modelProvider: 'gemini', customModelsConfig: { customModels: agy.snippet || [] } }, null, 2);
+}
+
+async function exportConfigToTransfer() {
+  try {
+    const path = $('#transfer-format').value === 'base64' ? '/api/config/export/base64' : '/api/config/export';
+    const res = await api(path, 'GET');
+    $('#transfer-data').value = typeof res.data === 'string' ? res.data : JSON.stringify(res.data, null, 2);
+    toast('Exported redacted configuration.');
+  } catch (err) {
+    toast('Export failed: ' + err.message, 'err');
+  }
+}
+
+async function copyTransferData() {
+  try {
+    await navigator.clipboard.writeText($('#transfer-data').value);
+    toast('Copied configuration data.');
+  } catch {
+    toast('Clipboard unavailable — copy the data manually.', 'err');
+  }
+}
+
+async function importConfigFromTransfer() {
+  if (!state.config || state.savingConfig) {
+    toast('Save in progress — wait before importing.', 'err');
+    return;
+  }
+  const raw = $('#transfer-data').value.trim();
+  const mode = $('#transfer-mode').value;
+  if (!raw || !['merge', 'replace'].includes(mode)) {
+    toast('Enter configuration data and choose a valid import mode.', 'err');
+    return;
+  }
+  let payload = raw;
+  if (raw.startsWith('{')) {
+    try { payload = JSON.parse(raw); }
+    catch { toast('Invalid JSON configuration.', 'err'); return; }
+  }
+  if (state.dirty || mode === 'replace') {
+    const warning = (state.dirty ? 'Unsaved draft changes will be discarded. ' : '') + (mode === 'replace' ? 'The saved configuration will be replaced. ' : '') + 'Continue with import?';
+    if (!window.confirm(warning)) return;
+  }
+  const op = ++state.saveOpSeq;
+  const startDraftSeq = state.draftSeq;
+  state.savingConfig = true;
+  const buttons = ['#btn-export-config', '#btn-copy-transfer', '#btn-import-config', '#btn-save', '#btn-pending-apply'].map((selector) => $(selector)).filter(Boolean);
+  buttons.forEach((button) => { button.disabled = true; });
+  renderModelCatalog();
+  try {
+    const res = await api('/api/config/import', 'POST', { data: payload, mode, sync: true });
+    state.configWriteSeq++;
+    if (res.antigravity) state.overview = { ...(state.overview || {}), antigravity: res.antigravity };
+    const hasNewerDraft = state.draftSeq !== startDraftSeq;
+    if (hasNewerDraft) {
+      state.dirty = true;
+      renderHeaderAndAlerts();
+      toast('Configuration imported; newer local edits remain in the draft. Save & Apply again to persist them.');
+    } else {
+      state.config = res.config || state.config;
+      state.lastFormSig = '';
+      state.lastProvidersSig = '';
+      if (mode === 'replace') state.discovered = {};
+      markDirty(false, false);
+      renderProviders();
+      renderRoutingForm();
+      toast('Imported configuration.');
+    }
+    if (res.syncError) {
+      toast('Imported config. Antigravity sync note: ' + res.syncError, 'err');
+    } else if (extractSettingsChanged(res)) {
+      showRestartHint('Antigravity settings updated. If new or changed models do not appear in the model picker, restart Antigravity (IDE or Desktop App).');
+    }
+    await loadAll(hasNewerDraft);
+  } catch (err) {
+    toast('Import failed: ' + err.message, 'err');
+  } finally {
+    buttons.slice(0, 3).forEach((button) => { button.disabled = false; });
+    if (state.saveOpSeq === op) {
+      state.savingConfig = false;
+      buttons.slice(3).forEach((button) => { button.disabled = false; });
+      renderModelCatalog();
+    }
+  }
 }
 
 /* ---------- Save, Sync & Probes ---------- */
@@ -4596,17 +4762,34 @@ function addProviderPreset(kind) {
     ollama: { id: 'ollama-' + n, name: 'Ollama (Local) ' + n, api: 'openai-compatible', auth: 'none', baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3.3' },
     lmstudio: { id: 'lmstudio-' + n, name: 'LM Studio (Local) ' + n, api: 'openai-compatible', auth: 'none', baseUrl: 'http://127.0.0.1:1234/v1', model: 'local-model' },
   };
-  const p = presets[kind] || presets.openai;
-  const isReasoning = p.api === 'anthropic-messages' || p.api === 'openai-responses' || p.api === 'kiro' || !!p.reasoning;
+  const p = state.presets?.[kind] || presets[kind] || presets.openai;
+  let id = p.id;
+  let suffix = 2;
+  while (usedIds.has(id.toLowerCase())) id = p.id + '-' + suffix++;
+  const fallbackReasoning = p.api === 'anthropic-messages' || p.api === 'openai-responses' || p.api === 'kiro' || !!p.reasoning;
+  const defaults = p.defaultModels || (p.model ? [{ id: p.model, name: p.model, inputs: ['text'], reasoning: fallbackReasoning, contextWindow: p.contextWindow || 200000, maxTokens: p.maxTokens || 32768, defaultMaxOut: 16384, supportsTools: true }] : []);
+  const aliases = new Set();
+  const models = defaults.map((m) => ({
+    ...m,
+    alias: uniqueAlias(m.alias || m.id, '', aliases),
+    name: m.name || m.id,
+    enabled: m.enabled !== false,
+    inputs: m.inputs?.length ? [...m.inputs] : ['text'],
+    reasoning: !!m.reasoning,
+    thinking: {
+      ...m.thinking,
+      mode: m.thinking?.mode || (m.reasoning ? 'anthropic-adaptive' : 'off'),
+      efforts: m.thinking?.efforts?.length ? [...m.thinking.efforts] : ['low', 'medium', 'high'],
+      defaultLevel: m.thinking?.defaultLevel || 'high',
+    },
+    defaultMaxOut: m.defaultMaxOut || Math.min(m.maxTokens || 16384, 16384),
+    supportsTools: m.supportsTools !== false,
+  }));
   state.config.providers.push({
-    id: p.id, name: p.name, enabled: true, api: p.api, baseUrl: p.baseUrl, auth: p.auth, apiKey: '', source: p.auth === 'none' ? 'local' : 'manual',
-    models: [{
-      id: p.model, alias: uniqueAlias(p.model), name: p.model, enabled: true, inputs: ['text'],
-      reasoning: isReasoning, thinking: { mode: isReasoning ? 'anthropic-adaptive' : 'off', efforts: ['low', 'medium', 'high'], defaultLevel: 'high' },
-      contextWindow: p.contextWindow || 200000, maxTokens: p.maxTokens || 32768, defaultMaxOut: 16384, supportsTools: true,
-    }],
+    id, name: p.name, enabled: true, api: p.api, baseUrl: p.baseUrl, auth: p.auth, apiKey: '',
+    source: p.auth === 'chatgpt-oauth' ? 'chatgpt' : p.auth === 'none' ? 'local' : 'manual', models,
   });
-  state.openSettings[p.id] = true;
+  state.openSettings[id] = true;
   markDirty(true);
   renderProviders();
   rerenderRoutingFormPreservingDrafts();
@@ -4981,6 +5164,11 @@ function init() {
     renderSubagentDiagnostics();
     markDirty(true);
   });
+  $('#btn-export-config').onclick = exportConfigToTransfer;
+  $('#btn-copy-transfer').onclick = copyTransferData;
+  $('#btn-import-config').onclick = importConfigFromTransfer;
+  $('#transfer-card').addEventListener('change', (e) => e.stopPropagation());
+  $('#transfer-card').addEventListener('input', (e) => e.stopPropagation());
   ['#sub-routing', '#sub-integration', '#panel-advanced'].forEach((s) => {
     $(s).addEventListener('change', () => markDirty(true));
     $(s).addEventListener('input', () => markDirty(true));

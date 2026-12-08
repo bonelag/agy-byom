@@ -6,6 +6,22 @@ All notable changes to **agy-byom** are documented here. Format follows
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-08
+
+### Added
+- **GPT-6.2 Codex cacheable system-prompt prefix** (PR #17 + `#20`): Placed Antigravity system instructions in the leading cacheable `developer` message for `gpt-6.2-astra` and `gpt-6.2-sol`, composed with per-model `systemPrompt`, while retaining the required top-level `instructions`.
+- **Expanded provider onboarding, redacted transfer, pricing & read-only MCP models** (PR #18 + `#24`, `#25`):
+  - Unified provider presets (`agy-byom presets --json` / `/api/v1/presets`, including Cloudflare Workers AI with non-mutating `{accountId}` URL templates), bounded same-origin paginated model discovery with restored Google AI Studio Gemini defaults and OpenRouter pricing extraction, and lock-safe Windows plugin/settings refresh (`readFileRetry` + symlink-safe `installPluginFrom`).
+  - Added redacted configuration export/import (`export-config` / `import-config` and BYOM Studio Transfer card) with Same-Origin Credential Binding, per-model `pricing` (`inputPerM`, `outputPerM`, `cacheReadPerM`, `cacheCreatePerM`) for Configured Estimated Cost, and the strictly read-only paginated MCP tool `byom_models`.
+- **Opt-in OpenAI-compatible `preserveReasoning`** (Issue #16 / `#22`): Added per-model `preserveReasoning` (default `false`; Studio `.m-preserve-reasoning` toggle) to forward multi-turn `reasoning_content` (with `ReplayCache` fallback) on both plain assistant and tool-call turns without breaking strict OpenAI/Azure endpoints.
+- **Opt-in context trimming & compaction effort control** (`#23`): Added `antigravity.enableContextTrim` (default `false`) with lazy shallow-copy trimming, automatic fallback to larger-context models on `ErrContextBudgetExceeded`, and `compactionEffort` overrides (preserving `"none"` on official OpenAI Responses and clamping `"none"` → `"low"` on Codex).
+
+### Fixed
+- **Non-Claude Anthropic Messages unsigned thinking boundary** (Issue #15 / `#21`, ADR `0002`): Added `OfficialAnthropic` protocol separation so compatible non-Claude backends (such as DeepSeek) retain unsigned thinking blocks and backfill missing thinking blocks before `tool_use` after `applyThinkingConfig`, fixing HTTP 400 errors; fixed streaming `content_block_start` signature accumulation and `content_block_stop` cleanup.
+- **Selective PR #18 hardening & safety exclusions** (`#23`–`#26`):
+  - Decoupled `/compact` requests from Background Utility Guard so compaction stays on the user's primary model with `SkipCache: true`; aligned media degradation/placeholder parity across all four translators; clamped telemetry cost `+Inf` overflow instead of resetting totals to zero; hardened CLI `--out` symlink/OS-case checks and `add-provider --json` error parity; and restored BYOM Studio quick-add `reasoning: true` for Anthropic Messages and OpenAI Responses.
+  - Intentionally excluded from PR #18 per ADRs `0001`/`0002`: active `byom_delegate` MCP tool (MCP stays strictly read-only), unverified `NativeCheckpointer` / `CASCADE_USE_EXPERIMENT_CHECKPOINTER` / `compactionThresholdPercent`, text `<DSML|invoke>` parser, and `GeminiContent.UnmarshalJSON` double-unmarshal.
+
 ## [1.5.0] - 2026-12-07
 
 ### Added

@@ -6,6 +6,49 @@ import (
 	"agy-byom/internal/config"
 )
 
+func TestThinkingOffAndNoneAcrossTranslators(t *testing.T) {
+	model := config.ModelConfig{ID: "test", Reasoning: true, MaxTokens: 4096, DefaultMaxOut: 4096, Thinking: config.ThinkingConfig{Mode: "anthropic-adaptive", DefaultLevel: "high"}}
+	req := &GeminiRequest{Contents: []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "hi"}}}}}
+	for _, effort := range []string{"off", "none"} {
+		t.Run(effort, func(t *testing.T) {
+			opts := TranslateOptions{Model: model, EffortOverride: effort}
+			anthropic, err := GeminiToAnthropic(req, opts)
+			if err != nil || anthropic.Thinking == nil || anthropic.Thinking.Type != "disabled" {
+				t.Fatalf("Anthropic thinking=%+v err=%v", anthropic.Thinking, err)
+			}
+			openai, err := GeminiToOpenAI(req, opts)
+			if err != nil || openai.ReasoningEffort != "" {
+				t.Fatalf("OpenAI reasoning=%q err=%v", openai.ReasoningEffort, err)
+			}
+			responses, err := GeminiToResponses(req, ResponsesOptions{TranslateOptions: opts, OfficialOpenAI: true})
+			if err != nil {
+				t.Fatalf("Responses err=%v", err)
+			}
+			if effort == "off" {
+				if responses.Reasoning != nil {
+					t.Fatalf("Responses reasoning=%+v, want nil for off", responses.Reasoning)
+				}
+			} else if responses.Reasoning == nil || responses.Reasoning.Effort != "none" {
+				t.Fatalf("Responses reasoning=%+v, want Effort=none", responses.Reasoning)
+			}
+			codexModel := model
+			codexModel.ID = "gpt-5.3-codex"
+			codexOpts := TranslateOptions{Model: codexModel, EffortOverride: effort}
+			codexResp, err := GeminiToResponses(req, ResponsesOptions{TranslateOptions: codexOpts, CodexBackend: true})
+			if err != nil {
+				t.Fatalf("Codex Responses err=%v", err)
+			}
+			if effort == "off" {
+				if codexResp.Reasoning != nil {
+					t.Fatalf("Codex Responses reasoning=%+v, want nil for off", codexResp.Reasoning)
+				}
+			} else if codexResp.Reasoning == nil || codexResp.Reasoning.Effort != "low" {
+				t.Fatalf("Codex Responses reasoning=%+v, want clamped Effort=low for none", codexResp.Reasoning)
+			}
+		})
+	}
+}
+
 func TestKiroThinkingBudgetMaxAndUltra(t *testing.T) {
 	for effort, want := range map[string]int{"max": 60000, "ultra": 64000, " Max ": 60000, " ULTRA ": 64000} {
 		if got := KiroThinkingBudget(effort); got != want {

@@ -212,6 +212,13 @@ func StreamAnthropicToGemini(
 						name:        ev.ContentBlock.Name,
 						initialArgs: initArgs,
 					}
+				} else if ev.ContentBlock.Type == "thinking" && ev.ContentBlock.Signature != "" {
+					sb, ok := thinkingSigs[ev.Index]
+					if !ok {
+						sb = &strings.Builder{}
+						thinkingSigs[ev.Index] = sb
+					}
+					sb.WriteString(ev.ContentBlock.Signature)
 				} else if ev.ContentBlock.Type == "text" && ev.ContentBlock.Text != "" {
 					return emitChunk(&GeminiResponse{
 						ResponseID:   usage.ResponseID,
@@ -294,9 +301,9 @@ func StreamAnthropicToGemini(
 				delete(thinkingSigs, ev.Index)
 				if text := thinkingText[ev.Index]; text != nil {
 					cache.storeThinking(text.String(), sb.String())
-					delete(thinkingText, ev.Index)
 				}
 			}
+			delete(thinkingText, ev.Index)
 			if tool, ok := activeTools[ev.Index]; ok {
 				delete(activeTools, ev.Index)
 				return emitToolCall(tool)

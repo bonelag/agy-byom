@@ -101,7 +101,7 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 	// Apply explicit @effort from model picker unless background-guard already
 	// lowered it or an explicit subagent route owns the request; carry it onto
 	// reasoning fallbacks too so a failover keeps the effort picked in the catalog.
-	if explicitEffort != "" && plan.Primary.Reason != "background-guard" && !strings.HasPrefix(plan.Primary.Reason, "subagent:") {
+	if explicitEffort != "" && !sig.IsCompaction && plan.Primary.Reason != "background-guard" && !strings.HasPrefix(plan.Primary.Reason, "subagent:") {
 		if plan.Primary.EffortOverride == "" {
 			plan.Primary.EffortOverride = explicitEffort
 		}
@@ -148,16 +148,29 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 		var callErr error
 		var accountID string
 		approxIn := sig.ApproxInputTokens
+		attemptReq := &gReq
+		if cfg.Antigravity.EnableContextTrim {
+			var trimmed bool
+			var trimErr error
+			attemptReq, trimmed, trimErr = protocol.TrimGeminiContext(&gReq, target.Model)
+			if trimErr != nil {
+				statusCode, callErr = http.StatusBadRequest, trimErr
+			} else if trimmed {
+				approxIn = protocol.ExtractRequestSignals(attemptReq).ApproxInputTokens
+			}
+		}
 		var actualEffort string
-		switch target.Provider.API {
-		case "openai-compatible":
-			statusCode, ttftMs, usage, callErr = s.executeOpenAITarget(r.Context(), w, cfg, &gReq, target, isStream, wantSSE, &actualEffort, approxIn)
-		case "openai-responses":
-			statusCode, ttftMs, usage, accountID, callErr = s.executeResponsesTargetWithEffort(r.Context(), w, cfg, &gReq, target, isStream, wantSSE, &actualEffort, approxIn)
-		case "kiro":
-			statusCode, ttftMs, usage, callErr = s.executeKiroTarget(r.Context(), w, &gReq, target, isStream, wantSSE, &actualEffort, approxIn)
-		default:
-			statusCode, ttftMs, usage, callErr = s.executeAnthropicTarget(r.Context(), w, cfg, &gReq, target, isStream, wantSSE, &actualEffort, approxIn)
+		if callErr == nil {
+			switch target.Provider.API {
+			case "openai-compatible":
+				statusCode, ttftMs, usage, callErr = s.executeOpenAITarget(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &actualEffort, approxIn)
+			case "openai-responses":
+				statusCode, ttftMs, usage, accountID, callErr = s.executeResponsesTargetWithEffort(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &actualEffort, approxIn)
+			case "kiro":
+				statusCode, ttftMs, usage, callErr = s.executeKiroTarget(r.Context(), w, attemptReq, target, isStream, wantSSE, &actualEffort, approxIn)
+			default:
+				statusCode, ttftMs, usage, callErr = s.executeAnthropicTarget(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &actualEffort, approxIn)
+			}
 		}
 		latencyMs := time.Since(start).Milliseconds()
 		routeReason := target.Reason
@@ -187,6 +200,7 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 				CacheReadTokens:   usage.CacheReadTokens,
 				CacheCreateTokens: usage.CacheCreationToken,
 				CacheUnknown:      usage.CacheUnknown,
+				EstimatedCostUSD:  estimatedCostUSD(target.Model.Pricing, usage),
 				ContextWindow:     target.Model.ContextWindow,
 			})
 			return
@@ -234,7 +248,8 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Only fallback on transient/upstream failures, not client 400 validation errors
-		if statusCode >= 400 && statusCode < 500 && statusCode != http.StatusTooManyRequests && statusCode != http.StatusRequestTimeout {
+		// (except context-budget exceeded on a smaller primary model, which may fit a larger fallback).
+		if statusCode >= 400 && statusCode < 500 && statusCode != http.StatusTooManyRequests && statusCode != http.StatusRequestTimeout && !errors.Is(callErr, protocol.ErrContextBudgetExceeded) {
 			break
 		}
 	}
@@ -253,6 +268,17 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 var errStreamCommitted = errors.New("stream already committed to client")
+
+func estimatedCostUSD(pricing *config.ModelPricingConfig, usage protocol.UsageSnapshot) float64 {
+	if pricing == nil {
+		return 0
+	}
+	cost := (float64(usage.InputTokens)*pricing.InputPerM +
+		float64(usage.OutputTokens)*pricing.OutputPerM +
+		float64(usage.CacheReadTokens)*pricing.CacheReadPerM +
+		float64(usage.CacheCreationToken)*pricing.CacheCreatePerM) / 1_000_000
+	return telemetry.SanitizeEstimatedCost(cost)
+}
 
 // isAccountPoolCooldown reports whether a ChatGPT account-pool failure is an
 // account cooldown (pool exhausted, or every account 429/usage-limited) rather
@@ -339,6 +365,10 @@ func (s *Server) executeAnthropicTarget(
 	actualEffort *string,
 	approxTokens ...int,
 ) (int, int64, protocol.UsageSnapshot, error) {
+	baseURL, err := config.ExpandProviderURL(target.Provider.BaseURL, target.Provider.AccountID)
+	if err != nil {
+		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
+	}
 	var approxInputTokens int
 	if len(approxTokens) > 0 {
 		approxInputTokens = approxTokens[0]
@@ -348,7 +378,8 @@ func (s *Server) executeAnthropicTarget(
 		Stream:            isStream,
 		EffortOverride:    target.EffortOverride,
 		PromptCache:       cfg.Routing.PromptCacheControl,
-		SkipCache:         target.Reason == "background-guard",
+		SkipCache:         target.SkipCache || target.Reason == "background-guard",
+		OfficialAnthropic: isOfficialAnthropicBase(baseURL),
 		ApproxInputTokens: approxInputTokens,
 	})
 	if err != nil {
@@ -363,7 +394,7 @@ func (s *Server) executeAnthropicTarget(
 		return http.StatusInternalServerError, 0, protocol.UsageSnapshot{}, err
 	}
 
-	endpoint := buildAnthropicMessagesURL(target.Provider.BaseURL)
+	endpoint := buildAnthropicMessagesURL(baseURL)
 	reqStart := time.Now()
 
 	retries := cfg.Guardrails.MaxRetries
@@ -618,6 +649,7 @@ func (s *Server) executeOpenAITarget(
 		Model:             target.Model,
 		Stream:            isStream,
 		EffortOverride:    target.EffortOverride,
+		TargetRef:         target.Ref,
 		ApproxInputTokens: approxInputTokens,
 	})
 	if err != nil {
@@ -631,7 +663,11 @@ func (s *Server) executeOpenAITarget(
 		return http.StatusInternalServerError, 0, protocol.UsageSnapshot{}, err
 	}
 
-	endpoint := buildOpenAIChatURL(target.Provider.BaseURL)
+	baseURL, err := config.ExpandProviderURL(target.Provider.BaseURL, target.Provider.AccountID)
+	if err != nil {
+		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
+	}
+	endpoint := buildOpenAIChatURL(baseURL)
 	reqStart := time.Now()
 	retries := max(0, cfg.Guardrails.MaxRetries)
 
@@ -724,6 +760,14 @@ func isOfficialOpenAIBase(baseURL string) bool {
 		return false
 	}
 	return strings.EqualFold(u.Host, "api.openai.com")
+}
+
+func isOfficialAnthropicBase(baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), "api.anthropic.com")
 }
 
 func derivePromptCacheKey(providerID, modelID, subagentMode string) string {
@@ -862,7 +906,11 @@ func (s *Server) executeResponsesOnce(
 	approxInputTokens int,
 	actualEffort *string,
 ) (int, int64, protocol.UsageSnapshot, error) {
-	officialOpenAI := isSIWC || isOfficialOpenAIBase(target.Provider.BaseURL)
+	baseURL, err := config.ExpandProviderURL(target.Provider.BaseURL, target.Provider.AccountID)
+	if err != nil {
+		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
+	}
+	officialOpenAI := isSIWC || isOfficialOpenAIBase(baseURL)
 	subagentMode := ""
 	if cfg.Routing.SubagentRoutingActive() {
 		subagentMode = router.NormalizeSubagentMode(target.SubagentMode)
@@ -888,7 +936,7 @@ func (s *Server) executeResponsesOnce(
 			Stream:            isStream,
 			EffortOverride:    target.EffortOverride,
 			PromptCache:       cfg.Routing.PromptCacheControl,
-			SkipCache:         target.Reason == "background-guard",
+			SkipCache:         target.SkipCache || target.Reason == "background-guard",
 			PromptCacheKey:    promptCacheKey,
 			ApproxInputTokens: approxInputTokens,
 		},
@@ -911,7 +959,7 @@ func (s *Server) executeResponsesOnce(
 		return http.StatusInternalServerError, 0, protocol.UsageSnapshot{}, err
 	}
 
-	endpoint := buildOpenAIResponsesURL(prov.BaseURL)
+	endpoint := buildOpenAIResponsesURL(baseURL)
 	if isSIWC {
 		prov.AuthType = "bearer"
 		prov.APIKey = config.NewSecret(siwcToken)

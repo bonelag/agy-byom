@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -87,6 +90,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		ProviderName  string   `json:"providerName"`
 		Enabled       bool     `json:"enabled"`
 		Inputs        []string `json:"inputs"`
+		Reasoning     bool     `json:"reasoning"`
+		SupportsTools bool     `json:"supportsTools"`
 		ContextWindow int      `json:"contextWindow"`
 		MaxTokens     int      `json:"maxTokens"`
 		Tags          []string `json:"tags"`
@@ -103,6 +108,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 				ProviderName:  p.Name,
 				Enabled:       p.Enabled && m.Enabled,
 				Inputs:        m.Inputs,
+				Reasoning:     m.Reasoning,
+				SupportsTools: m.SupportsTools,
 				ContextWindow: m.ContextWindow,
 				MaxTokens:     m.MaxTokens,
 				Tags:          m.Tags,
@@ -156,6 +163,64 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 		"configPath": s.store.Path(),
 		"endpoint":   antigravity.EndpointBase(cfg),
 	})
+}
+
+func (s *Server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	data, err := s.store.ExportRedactedConfig(format)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	var payload any = json.RawMessage(data)
+	if format == "base64" {
+		payload = string(data)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": payload})
+}
+
+func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
+	data, err := io.ReadAll(io.LimitReader(r.Body, (2<<20)+1))
+	if err != nil || len(data) > 2<<20 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid or oversized config import"})
+		return
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil || fields == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "config import must be a JSON object"})
+		return
+	}
+	mode := r.URL.Query().Get("mode")
+	syncParam := strings.TrimSpace(r.URL.Query().Get("sync"))
+	syncRequested := syncParam == "1" || strings.EqualFold(syncParam, "true")
+	if raw, wrapped := fields["data"]; wrapped {
+		if value, ok := fields["mode"]; ok && json.Unmarshal(value, &mode) != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid import mode"})
+			return
+		}
+		if value, ok := fields["sync"]; ok && json.Unmarshal(value, &syncRequested) != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid sync flag"})
+			return
+		}
+		data = raw
+	}
+	updated, err := s.store.ImportConfig(data, mode)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	s.guard.UpdateConfig(updated.Guardrails)
+	result := map[string]any{"ok": true, "config": updated}
+	if syncRequested {
+		status, syncErr := antigravity.ApplySync(updated)
+		result["synced"] = syncErr == nil
+		if syncErr != nil {
+			result["syncError"] = syncErr.Error()
+		} else {
+			result["antigravity"] = status
+		}
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
@@ -234,10 +299,6 @@ type providerActionReq struct {
 	CustomHeaders map[string]string `json:"customHeaders"`
 }
 
-func isMaskedInput(v string) bool {
-	return v == "" || strings.Contains(v, "••••") || v == "[REDACTED]"
-}
-
 func resolveActionProvider(cfg config.Config, req providerActionReq) (config.ProviderConfig, string, error) {
 	var saved *config.ProviderConfig
 	for i := range cfg.Providers {
@@ -256,10 +317,16 @@ func resolveActionProvider(cfg config.Config, req providerActionReq) (config.Pro
 		if modelID == "" && len(saved.Models) > 0 {
 			modelID = saved.Models[0].ID
 		}
-		if err := config.ValidateUpstreamURL(saved.BaseURL, cfg.Server.AllowInsecureLAN); err != nil {
+		out := *saved
+		expandedURL, err := config.ExpandProviderURL(out.BaseURL, out.AccountID)
+		if err != nil {
 			return config.ProviderConfig{}, "", err
 		}
-		return *saved, modelID, nil
+		out.BaseURL = expandedURL
+		if err := config.ValidateUpstreamURL(out.BaseURL, cfg.Server.AllowInsecureLAN); err != nil {
+			return config.ProviderConfig{}, "", err
+		}
+		return out, modelID, nil
 	}
 
 	api := config.NormalizeAPIType(req.API)
@@ -287,20 +354,8 @@ func resolveActionProvider(cfg config.Config, req providerActionReq) (config.Pro
 	if api == "kiro" && baseURL == "" {
 		baseURL = "https://kiro.dev"
 	}
-	key := req.APIKey
-	if isMaskedInput(key) && saved != nil {
-		key = saved.APIKey.Expose()
-	} else if strings.Contains(key, "••••") || key == "[REDACTED]" {
-		return config.ProviderConfig{}, "", errors.New("replace masked API key placeholder with a real key before testing")
-	}
-
 	hdrs := make(map[string]string, len(req.CustomHeaders))
 	for hk, hv := range req.CustomHeaders {
-		if isMaskedInput(hv) && saved != nil {
-			if pv, ok := saved.CustomHeaders[hk]; ok {
-				hv = pv
-			}
-		}
 		if strings.TrimSpace(hk) != "" {
 			hdrs[hk] = hv
 		}
@@ -316,10 +371,18 @@ func resolveActionProvider(cfg config.Config, req providerActionReq) (config.Pro
 		BaseURL:       baseURL,
 		API:           api,
 		AuthType:      authType,
-		APIKey:        config.NewSecret(key),
+		APIKey:        config.NewSecret(req.APIKey),
 		AccountID:     accountID,
 		CustomHeaders: hdrs,
 	}
+	if err := config.ResolveProviderCredentials(&prov, saved, true); err != nil {
+		return config.ProviderConfig{}, "", err
+	}
+	expandedURL, err := config.ExpandProviderURL(prov.BaseURL, prov.AccountID)
+	if err != nil {
+		return config.ProviderConfig{}, "", err
+	}
+	prov.BaseURL = expandedURL
 	// Probe/test actions carry no Models field; keep the saved models so
 	// reasoning probes (probeReasoning) also work for unsaved UI edits.
 	if saved != nil {
@@ -372,7 +435,7 @@ func (s *Server) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 	defer cancel()
 
 	if prov.API == "kiro" {
@@ -445,111 +508,373 @@ func (s *Server) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	endpoint := buildModelsListURL(prov.BaseURL)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	if prov.API == "anthropic-messages" {
-		httpReq.Header.Set("anthropic-version", anthropicVersion)
-	}
-	applyProviderAuth(httpReq, prov)
-
-	client := s.noRedirectClient()
-	resp, err := client.Do(httpReq)
+	endpoint, models, err := s.discoverProviderModels(ctx, cfg, prov)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": redactProviderSecrets(err.Error(), prov)})
 		return
 	}
-	defer resp.Body.Close()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "endpoint": endpoint, "models": models})
+}
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if resp.StatusCode >= 400 {
-		msg := redactProviderSecrets(strings.TrimSpace(string(body)), prov)
-		if len(msg) > 260 {
-			msg = msg[:260]
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg)})
-		return
+type discoveredModel struct {
+	ID            string                     `json:"id"`
+	Name          string                     `json:"name"`
+	Reasoning     *bool                      `json:"reasoning,omitempty"`
+	ContextWindow int                        `json:"contextWindow,omitempty"`
+	MaxTokens     int                        `json:"maxTokens,omitempty"`
+	Inputs        []string                   `json:"inputs,omitempty"`
+	Pricing       *config.ModelPricingConfig `json:"pricing,omitempty"`
+}
+
+func discoveryKind(prov config.ProviderConfig, u *url.URL) string {
+	identity := strings.ToLower(prov.ID + " " + u.Hostname())
+	switch {
+	case strings.Contains(identity, "workers-ai") || strings.Contains(identity, "cloudflare") && strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/ai/v1"):
+		return "workers-ai"
+	case strings.Contains(identity, "dashscope"):
+		return "dashscope"
+	case strings.Contains(identity, "fireworks"):
+		return "fireworks"
+	case strings.Contains(identity, "siliconflow"):
+		return "siliconflow"
+	case strings.Contains(identity, "openrouter"):
+		return "openrouter"
+	default:
+		return "generic"
 	}
+}
 
-	type discoveredModel struct {
-		ID            string `json:"id"`
-		Name          string `json:"name"`
-		Reasoning     *bool  `json:"reasoning,omitempty"`
-		ContextWindow int    `json:"contextWindow,omitempty"`
-		MaxTokens     int    `json:"maxTokens,omitempty"`
+func discoveryURL(prov config.ProviderConfig) (*url.URL, string, error) {
+	u, err := url.Parse(prov.BaseURL)
+	if err != nil {
+		return nil, "", errors.New("invalid provider URL")
+	}
+	kind := discoveryKind(prov, u)
+	query := u.Query()
+	u.RawQuery, u.Fragment = "", ""
+	if kind == "workers-ai" && strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/ai/v1") {
+		u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/v1") + "/models/search"
+	} else {
+		u, err = url.Parse(buildModelsListURL(u.String()))
+		if err != nil {
+			return nil, "", errors.New("invalid model discovery URL")
+		}
+	}
+	switch kind {
+	case "workers-ai":
+		query.Set("page", "1")
+		query.Set("per_page", "100")
+	case "dashscope":
+		query.Set("page_no", "1")
+		query.Set("page_size", "100")
+	case "siliconflow":
+		query.Set("sub_type", "chat")
+	}
+	u.RawQuery = query.Encode()
+	return u, kind, nil
+}
+
+func validateDiscoveryURL(raw, origin string, allowLAN bool) error {
+	if !config.SameBaseURLOrigin(raw, origin) {
+		return errors.New("model discovery pagination must remain on the provider origin")
+	}
+	if err := config.ValidateUpstreamURL(raw, allowLAN); err != nil {
+		return errors.New("unsafe model discovery URL")
+	}
+	return nil
+}
+
+// discoverProviderModels bounds each response and never follows redirects or
+// pagination links outside the configured provider origin.
+func (s *Server) discoverProviderModels(ctx context.Context, cfg config.Config, prov config.ProviderConfig) (string, []discoveredModel, error) {
+	if expandedURL, err := config.ExpandProviderURL(prov.BaseURL, prov.AccountID); err != nil {
+		return "", nil, err
+	} else {
+		prov.BaseURL = expandedURL
 	}
 	isGoogleAI := strings.Contains(strings.ToLower(prov.BaseURL), "generativelanguage.googleapis.com")
-	enrichDiscovered := func(id, name string) discoveredModel {
-		dm := discoveredModel{ID: id, Name: name}
-		if isGoogleAI {
-			low := strings.ToLower(id)
-			isNonChat := strings.Contains(low, "embedding") || strings.Contains(low, "imagen") ||
-				strings.Contains(low, "veo") || strings.Contains(low, "tts") || strings.Contains(low, "aqa")
-			if strings.Contains(low, "gemini") && !isNonChat {
-				r := true
-				dm.Reasoning = &r
-				dm.ContextWindow = 1000000
-				dm.MaxTokens = 65536
+	u, kind, err := discoveryURL(prov)
+	if err != nil {
+		return "", nil, err
+	}
+	endpoint := u.String()
+	seenModels, visited, seenTokens := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	models := make([]discoveredModel, 0)
+	client := s.noRedirectClient()
+	for page := 1; page <= 10; page++ {
+		current := u.String()
+		if err := validateDiscoveryURL(current, prov.BaseURL, cfg.Server.AllowInsecureLAN); err != nil {
+			return endpoint, nil, err
+		}
+		if visited[current] {
+			break
+		}
+		visited[current] = true
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
+		if err != nil {
+			return endpoint, nil, errors.New("invalid model discovery request")
+		}
+		if prov.API == "anthropic-messages" {
+			req.Header.Set("anthropic-version", anthropicVersion)
+		}
+		applyProviderAuth(req, prov)
+		resp, err := client.Do(req)
+		if err != nil {
+			return endpoint, nil, fmt.Errorf("upstream model discovery failed: %s", redactProviderSecrets(err.Error(), prov))
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
+		resp.Body.Close()
+		if readErr != nil {
+			return endpoint, nil, errors.New("failed to read upstream model listing")
+		}
+		if len(body) > 2<<20 {
+			return endpoint, nil, errors.New("upstream model listing exceeded the 2 MiB response limit")
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return endpoint, nil, fmt.Errorf("upstream HTTP %d: provider model listing was not accessible", resp.StatusCode)
+		}
+		var payload any
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return endpoint, nil, errors.New("upstream model listing was not valid JSON (provider access or HTML response)")
+		}
+		var obj map[string]any
+		var entries []any
+		switch value := payload.(type) {
+		case []any:
+			entries = value
+		case map[string]any:
+			obj = value
+			if success, ok := obj["success"].(bool); ok && !success {
+				return endpoint, nil, errors.New("upstream reported that model discovery was unsuccessful")
+			}
+			for _, key := range []string{"data", "models", "result"} {
+				if list, ok := obj[key].([]any); ok {
+					entries = list
+					break
+				}
+			}
+		default:
+			return endpoint, nil, errors.New("upstream model listing had an unsupported format")
+		}
+		newModels := 0
+		for _, raw := range entries {
+			m, ok := parseDiscoveredModel(raw, kind, isGoogleAI)
+			if !ok || seenModels[m.ID] {
+				continue
+			}
+			seenModels[m.ID] = true
+			models = append(models, m)
+			newModels++
+		}
+		// Validate advertised next links before deciding whether to stop, even
+		// when the page was empty or contained only duplicate models.
+		if next := discoveryString(obj, "next"); next != "" {
+			ref, err := url.Parse(next)
+			if err != nil {
+				return endpoint, nil, errors.New("invalid model discovery pagination URL")
+			}
+			nextURL := u.ResolveReference(ref)
+			if err := validateDiscoveryURL(nextURL.String(), prov.BaseURL, cfg.Server.AllowInsecureLAN); err != nil {
+				return endpoint, nil, err
+			}
+			if newModels == 0 {
+				break
+			}
+			u = nextURL
+			continue
+		}
+		if newModels == 0 {
+			break
+		}
+		query := u.Query()
+		switch kind {
+		case "workers-ai":
+			if info, ok := obj["result_info"].(map[string]any); ok {
+				if total := discoveryInt(info, "total_pages", "totalPages"); total > 0 && page >= total {
+					return endpoint, models, nil
+				}
+			}
+			query.Set("page", strconv.Itoa(page+1))
+		case "dashscope":
+			query.Set("page_no", strconv.Itoa(page+1))
+		case "fireworks":
+			token := discoveryString(obj, "nextPageToken", "next_page_token")
+			if token == "" || seenTokens[token] {
+				return endpoint, models, nil
+			}
+			seenTokens[token] = true
+			query.Set("pageToken", token)
+		default:
+			return endpoint, models, nil
+		}
+		u.RawQuery = query.Encode()
+	}
+	return endpoint, models, nil
+}
+
+func discoveryString(object map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if value, ok := object[key].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+func discoveryNumber(object map[string]any, keys ...string) (float64, bool) {
+	for _, key := range keys {
+		var value float64
+		var err error
+		switch raw := object[key].(type) {
+		case float64:
+			value = raw
+		case string:
+			value, err = strconv.ParseFloat(raw, 64)
+		default:
+			continue
+		}
+		if err == nil && !math.IsNaN(value) && !math.IsInf(value, 0) && value >= 0 {
+			return value, true
+		}
+	}
+	return 0, false
+}
+
+func discoveryInt(object map[string]any, keys ...string) int {
+	value, ok := discoveryNumber(object, keys...)
+	if !ok || value > float64(int(^uint(0)>>1)) {
+		return 0
+	}
+	return int(value)
+}
+
+func isNonChatDiscoveryCategory(category string) bool {
+	for _, nonChat := range []string{"embedding", "rerank", "moderation", "text-to-speech", "speech-to-text", "audio-transcription", "whisper", "imagen", "veo"} {
+		if strings.Contains(category, nonChat) {
+			return true
+		}
+	}
+	for _, token := range strings.FieldsFunc(category, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	}) {
+		if token == "aqa" || token == "tts" || token == "embed" || token == "embeddings" {
+			return true
+		}
+	}
+	return false
+}
+
+func parseDiscoveredModel(raw any, kind string, isGoogleAI bool) (discoveredModel, bool) {
+	object, ok := raw.(map[string]any)
+	if !ok {
+		if name, ok := raw.(string); ok {
+			object = map[string]any{"id": name}
+		} else {
+			return discoveredModel{}, false
+		}
+	}
+	id := discoveryString(object, "id", "name", "model")
+	if id == "" {
+		return discoveredModel{}, false
+	}
+	category := strings.ToLower(id + " " + discoveryString(object, "type", "task", "pipeline_tag", "sub_type"))
+	if isNonChatDiscoveryCategory(category) {
+		return discoveredModel{}, false
+	}
+	name := discoveryString(object, "display_name", "displayName", "name")
+	if name == "" {
+		name = id
+	}
+	model := discoveredModel{
+		ID: id, Name: name,
+		ContextWindow: discoveryInt(object, "contextWindow", "context_window", "context_length", "max_context_length", "inputTokenLimit"),
+		MaxTokens:     discoveryInt(object, "maxTokens", "max_tokens", "max_output_tokens", "maxOutputTokens", "outputTokenLimit"),
+	}
+	if top, ok := object["top_provider"].(map[string]any); ok && model.MaxTokens == 0 {
+		model.MaxTokens = discoveryInt(top, "max_completion_tokens", "max_output_tokens")
+	}
+	if limits, ok := object["limits"].(map[string]any); ok {
+		if model.ContextWindow == 0 {
+			model.ContextWindow = discoveryInt(limits, "context", "context_window", "input")
+		}
+		if model.MaxTokens == 0 {
+			model.MaxTokens = discoveryInt(limits, "output", "max_output_tokens")
+		}
+	}
+	if reasoning, ok := object["reasoning"].(bool); ok {
+		model.Reasoning = &reasoning
+	} else if parameters, ok := object["supported_parameters"].([]any); ok {
+		for _, parameter := range parameters {
+			if name, ok := parameter.(string); ok && (name == "reasoning" || name == "reasoning_effort") {
+				reasoning := true
+				model.Reasoning = &reasoning
+				break
 			}
 		}
-		return dm
 	}
-	var parsed struct {
-		Data []struct {
-			ID          string `json:"id"`
-			DisplayName string `json:"display_name"`
-			Name        string `json:"name"`
-		} `json:"data"`
-		Models []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"models"`
+	var inputs any
+	for _, key := range []string{"inputs", "input_modalities", "inputModalities"} {
+		if object[key] != nil {
+			inputs = object[key]
+			break
+		}
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "upstream /models did not return JSON"})
-		return
+	if architecture, ok := object["architecture"].(map[string]any); ok && inputs == nil {
+		inputs = architecture["input_modalities"]
 	}
-
-	seen := map[string]bool{}
-	out := make([]discoveredModel, 0, len(parsed.Data)+len(parsed.Models))
-	for _, m := range parsed.Data {
-		id := strings.TrimSpace(m.ID)
-		if id == "" || seen[id] {
-			continue
+	if list, ok := inputs.([]any); ok {
+		seen := map[string]bool{}
+		for _, rawInput := range list {
+			if input, ok := rawInput.(string); ok {
+				input = strings.ToLower(strings.TrimSpace(input))
+				if input != "" && !seen[input] {
+					model.Inputs = append(model.Inputs, input)
+					seen[input] = true
+				}
+			}
 		}
-		seen[id] = true
-		name := strings.TrimSpace(m.DisplayName)
-		if name == "" {
-			name = strings.TrimSpace(m.Name)
-		}
-		if name == "" {
-			name = id
-		}
-		out = append(out, enrichDiscovered(id, name))
 	}
-	for _, m := range parsed.Models {
-		id := strings.TrimSpace(m.ID)
-		if id == "" {
-			id = strings.TrimSpace(m.Name)
+	if price, ok := object["pricing"].(map[string]any); ok {
+		input, hasInput := discoveryNumber(price, "inputPerM", "input_per_million")
+		output, hasOutput := discoveryNumber(price, "outputPerM", "output_per_million")
+		cache, hasCache := discoveryNumber(price, "cacheReadPerM", "cache_read_per_million")
+		cacheCreate, hasCacheCreate := discoveryNumber(price, "cacheCreatePerM", "cache_create_per_million", "cache_write_per_million")
+		if kind == "openrouter" {
+			if value, ok := discoveryNumber(price, "prompt"); ok {
+				input, hasInput = value*1e6, true
+			}
+			if value, ok := discoveryNumber(price, "completion"); ok {
+				output, hasOutput = value*1e6, true
+			}
+			if value, ok := discoveryNumber(price, "input_cache_read"); ok {
+				cache, hasCache = value*1e6, true
+			}
+			if value, ok := discoveryNumber(price, "input_cache_write"); ok {
+				cacheCreate, hasCacheCreate = value*1e6, true
+			}
 		}
-		if id == "" || seen[id] {
-			continue
+		if hasInput || hasOutput || hasCache || hasCacheCreate {
+			model.Pricing = &config.ModelPricingConfig{
+				InputPerM:       input,
+				OutputPerM:      output,
+				CacheReadPerM:   cache,
+				CacheCreatePerM: cacheCreate,
+			}
 		}
-		seen[id] = true
-		name := strings.TrimSpace(m.Name)
-		if name == "" {
-			name = id
-		}
-		out = append(out, enrichDiscovered(id, name))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"endpoint": endpoint,
-		"models":   out,
-	})
+	if isGoogleAI && strings.Contains(strings.ToLower(model.ID), "gemini") {
+		if model.Reasoning == nil {
+			r := true
+			model.Reasoning = &r
+		}
+		if model.ContextWindow == 0 {
+			model.ContextWindow = 1000000
+		}
+		if model.MaxTokens == 0 {
+			model.MaxTokens = 65536
+		}
+	}
+	return model, true
 }
 
 // hydrateActionAuth fills bearer credentials for probe/discover actions and
@@ -957,6 +1282,7 @@ func (s *Server) handleTestTools(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(raw, &payloadMap)
 	default:
 		endpoint = buildAnthropicMessagesURL(provCopy.BaseURL)
+		tOpts.OfficialAnthropic = isOfficialAnthropicBase(provCopy.BaseURL)
 		aReq, err := protocol.GeminiToAnthropic(gReq, tOpts)
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
@@ -1057,19 +1383,7 @@ func (s *Server) handleTestTools(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-type localRuntimeCandidate struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	BaseURL string `json:"baseUrl"`
-	API     string `json:"api"`
-}
-
-var defaultLocalRuntimes = []localRuntimeCandidate{
-	{ID: "ollama", Name: "Ollama (Local)", BaseURL: "http://127.0.0.1:11434/v1", API: "openai-compatible"},
-	{ID: "lmstudio", Name: "LM Studio (Local)", BaseURL: "http://127.0.0.1:1234/v1", API: "openai-compatible"},
-	{ID: "vllm", Name: "vLLM (Local)", BaseURL: "http://127.0.0.1:8000/v1", API: "openai-compatible"},
-	{ID: "llamacpp", Name: "llama.cpp (Local)", BaseURL: "http://127.0.0.1:8080/v1", API: "openai-compatible"},
-}
+var defaultLocalRuntimes = config.DefaultLocalRuntimes()
 
 func (s *Server) handleDetectLocal(w http.ResponseWriter, r *http.Request) {
 	type detectedRuntime struct {

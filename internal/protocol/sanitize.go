@@ -79,17 +79,72 @@ func toolUseAsText(b AnthropicContentBlock) AnthropicContentBlock {
 }
 
 func toolResultAsText(b AnthropicContentBlock) AnthropicContentBlock {
-	content := ""
-	switch v := b.Content.(type) {
-	case string:
-		content = v
-	default:
-		raw, _ := json.Marshal(v)
-		content = string(raw)
-	}
+	content := toolResultContentText(b.Content, "[Attached image omitted]")
 	return AnthropicContentBlock{
 		Type: "text",
 		Text: "[Earlier tool result]\n" + truncate(content, 8000),
+	}
+}
+
+// structuredToolResultBlocks accepts both in-memory translated blocks and
+// generic JSON-decoded blocks without ever stringifying their image sources.
+func structuredToolResultBlocks(content any) ([]AnthropicContentBlock, bool) {
+	switch value := content.(type) {
+	case []AnthropicContentBlock:
+		return value, true
+	case []any:
+		blocks := make([]AnthropicContentBlock, 0, len(value))
+		for _, item := range value {
+			switch block := item.(type) {
+			case AnthropicContentBlock:
+				blocks = append(blocks, block)
+			case string:
+				blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: block})
+			case map[string]any:
+				b := AnthropicContentBlock{}
+				b.Type, _ = block["type"].(string)
+				b.Text, _ = block["text"].(string)
+				if source, ok := block["source"].(map[string]any); ok {
+					b.Source = &AnthropicMediaSource{}
+					b.Source.Type, _ = source["type"].(string)
+					b.Source.MediaType, _ = source["media_type"].(string)
+					b.Source.Data, _ = source["data"].(string)
+					b.Source.URL, _ = source["url"].(string)
+				}
+				blocks = append(blocks, b)
+			}
+		}
+		return blocks, true
+	default:
+		return nil, false
+	}
+}
+
+func toolResultContentText(content any, imageNote string) string {
+	if blocks, ok := structuredToolResultBlocks(content); ok {
+		var text []string
+		for _, block := range blocks {
+			switch block.Type {
+			case "text":
+				if block.Text != "" {
+					text = append(text, block.Text)
+				}
+			case "image":
+				if imageNote != "" {
+					text = append(text, imageNote)
+				}
+			}
+		}
+		return strings.Join(text, "\n")
+	}
+	switch value := content.(type) {
+	case nil:
+		return ""
+	case string:
+		return value
+	default:
+		raw, _ := json.Marshal(value)
+		return string(raw)
 	}
 }
 
@@ -176,14 +231,7 @@ func isValidationError(b AnthropicContentBlock) bool {
 	if b.IsError {
 		return true
 	}
-	s := ""
-	switch v := b.Content.(type) {
-	case string:
-		s = v
-	default:
-		raw, _ := json.Marshal(v)
-		s = string(raw)
-	}
+	s := toolResultContentText(b.Content, "")
 	for _, frag := range []string{"invalid arguments", "expected a JSON object", "got null", "invalid tool call", "missing required"} {
 		if strings.Contains(s, frag) {
 			return true
