@@ -4,7 +4,8 @@ DIST_DIR := dist
 # How the binary self-identifies in `doctor` build info: "source" for local
 # builds; the release workflow overrides it with BUILD_ORIGIN=release.
 BUILD_ORIGIN ?= source
-LDFLAGS := -s -w -X agy-byom/internal/version.BuildOrigin=$(BUILD_ORIGIN)
+UPDATE_REPO ?= minhdevtry/agy-byom
+LDFLAGS := -s -w -X agy-byom/internal/version.BuildOrigin=$(BUILD_ORIGIN) -X agy-byom/internal/version.DefaultUpdateRepo=$(UPDATE_REPO)
 
 .PHONY: all build test check clean cross install-local setup sync-plugin
 
@@ -16,9 +17,11 @@ test: sync-plugin
 # Fast pre-commit gate: formatting, plugin sync, vet, JS/shell syntax.
 check:
 	@out=$$(gofmt -l .); if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
-	diff -ru plugin internal/plugin/dist
+	node scripts/build_studio.mjs --check
+	diff -ru --exclude=src plugin internal/plugin/dist
 	go vet ./...
 	node --check plugin/sidecars/byom_studio/main.mjs
+	node --check scripts/build_studio.mjs
 	node --check plugin/sidecars/byom_studio/autostart.mjs
 	node --test tests/studio_autostart_test.mjs
 	bash -n install.sh get.sh
@@ -29,9 +32,11 @@ setup:
 
 # Keep the embedded plugin copy (used by release binaries) in sync with plugin/.
 sync-plugin:
+	node scripts/build_studio.mjs
 	rm -rf internal/plugin/dist
 	mkdir -p internal/plugin/dist
 	cp -r plugin/. internal/plugin/dist/
+	rm -rf internal/plugin/dist/sidecars/byom_studio/src
 
 build: sync-plugin
 	go build -trimpath -ldflags="$(LDFLAGS)" -o $(BINARY) ./cmd/agy-byom

@@ -411,6 +411,9 @@ func cmdAddProvider(args []string) error {
 		}
 		models = append(models, mc)
 	}
+	if len(models) == 0 {
+		return fail(errors.New("--model must contain at least one model ID"))
+	}
 
 	store, err := config.NewStore(*cfgPath)
 	if err != nil {

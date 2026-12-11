@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -73,6 +74,10 @@ func main() {
 		err = cmdStatus(args)
 	case "check-update":
 		err = cmdCheckUpdate(args)
+	case "update":
+		err = cmdUpdate(args)
+	case "_finish-update":
+		err = cmdFinishUpdate(args)
 	case "doctor":
 		err = cmdDoctor(args)
 	case "install":
@@ -121,6 +126,7 @@ Usage:
   agy-byom sync-antigravity [--remove] [--unlock-orchestrator]  Sync models; optionally enable BYOM Orchestrator mode
   agy-byom status [--json]                                      Show live gateway status & metrics (JSON)
   agy-byom check-update [--json]                                Check GitHub Releases for a newer version (no gateway needed)
+  agy-byom update [--check] [--yes] [--force] [--repo owner/repo] [--json]  Self-update agy-byom from verified GitHub Releases
   agy-byom doctor [--json]                                      Verify vault security, plugin version, Antigravity sync & live upstreams
   agy-byom install [--sync] [--unlock-orchestrator]             Install background service, refresh the Studio plugin & optionally enable Orchestrator mode
   agy-byom install-plugin [--source ./plugin]        Install BYOM Studio plugin (Sidecar UI, MCP, Rules, Skill)
@@ -153,6 +159,8 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	cleanupStaleUpdateFilesOnStartup()
+	syncInstalledPluginOnStartup()
 	tel := telemetry.NewStore(dataDir)
 	srv := server.New(store, tel)
 
@@ -170,6 +178,8 @@ func cmdServe(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	srv.SetShutdownFunc(stop)
 
 	// Bind the background update refresher to the signal context so the
 	// goroutine (and its ticker) stops cleanly on shutdown. The gateway
@@ -984,6 +994,30 @@ func cmdInstall(args []string) error {
 	return nil
 }
 
+// cleanupStaleUpdateFilesOnStartup best-effort removes leftover updater stage
+// and .old files next to the running binary when `agy-byom serve` starts.
+func cleanupStaleUpdateFilesOnStartup() {
+	exe, err := osExecutable()
+	if err != nil {
+		return
+	}
+	version.CleanupStaleUpdateFiles(exe)
+}
+
+// syncInstalledPluginOnStartup keeps an already-installed BYOM Studio plugin
+// aligned with release binaries when `agy-byom serve` starts. It never fails
+// server startup.
+func syncInstalledPluginOnStartup() {
+	if cliBuildOrigin != "release" {
+		return
+	}
+	st := installedPluginStatus()
+	if !st.Installed || st.InstalledVersion == version.Version {
+		return
+	}
+	refreshInstalledPlugin()
+}
+
 // refreshInstalledPlugin keeps an already-installed BYOM Studio plugin in step
 // with this binary. `install` used to leave it alone, so upgrading agy-byom
 // silently kept an old sidecar UI and MCP config until install-plugin was run
@@ -1154,9 +1188,13 @@ func agyDefaultModelArg(cfg config.Config) string {
 	return ref
 }
 
+// cliBuildOrigin mirrors version.BuildOrigin so tests can verify release vs source plugin selection.
+var cliBuildOrigin = version.BuildOrigin
+
 func cmdInstallPlugin(args []string) error {
 	fset := flag.NewFlagSet("install-plugin", flag.ExitOnError)
-	srcDir := fset.String("source", "", "Path to agy-byom plugin directory (default: ./plugin if present, else the copy embedded in this binary)")
+	srcDir := fset.String("source", "", "Path to agy-byom plugin directory (default: embedded copy for release builds; ./plugin if present for source builds)")
+	ifInstalled := fset.Bool("if-installed", false, "Only refresh the plugin when it is already installed")
 	_ = fset.Parse(args)
 
 	home, err := os.UserHomeDir()
@@ -1164,6 +1202,14 @@ func cmdInstallPlugin(args []string) error {
 		return err
 	}
 	dstDir := installedPluginDir(home)
+	if *ifInstalled {
+		if _, err := os.Stat(filepath.Join(dstDir, "plugin.json")); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+	}
 	if err := installPluginFrom(*srcDir, dstDir); err != nil {
 		return err
 	}
@@ -1171,14 +1217,13 @@ func cmdInstallPlugin(args []string) error {
 	return nil
 }
 
-// installPluginFrom writes the plugin into dstDir from src (explicit path,
-// ./plugin in a repo checkout, or the copy embedded in this binary when neither
-// exists) and points its MCP config at this binary. It is shared by
-// `install-plugin` and the refresh `install` does, so both stay identical.
+// installPluginFrom uses an explicit path, a source checkout's ./plugin, or the
+// embedded copy. Release builds default to embedded assets regardless of CWD.
+// It is shared by `install-plugin` and the refresh `install` does.
 func installPluginFrom(src, dstDir string) error {
-	if src == "" {
-		// A repo checkout has plugin/plugin.json; a release binary run from
-		// anywhere else falls back to the embedded copy, so CWD never matters.
+	if src == "" && cliBuildOrigin != "release" {
+		// A source checkout uses ./plugin/plugin.json when run from repo root;
+		// release binaries always install their embedded copy unless --source is set.
 		if _, err := os.Stat(filepath.Join("plugin", "plugin.json")); err == nil {
 			src = "plugin"
 		}
@@ -1351,7 +1396,7 @@ func syncPluginFiles(source fs.FS, dstDir string) error {
 		if err != nil {
 			return err
 		}
-		if path == "hooks.json" {
+		if path == "hooks.json" || path == "sidecars/byom_studio/src" {
 			if entry.IsDir() {
 				return fs.SkipDir
 			}
@@ -1388,9 +1433,55 @@ func syncPluginFiles(source fs.FS, dstDir string) error {
 			return err
 		}
 	}
+	type priorFile struct {
+		path   string
+		data   []byte
+		mode   fs.FileMode
+		exists bool
+	}
+	prior := make([]priorFile, 0, len(files))
 	for _, file := range files {
-		if err := os.WriteFile(filepath.Join(dstDir, filepath.FromSlash(file.name)), file.data, 0o644); err != nil {
+		path := filepath.Join(dstDir, filepath.FromSlash(file.name))
+		previous := priorFile{path: path}
+		info, err := os.Lstat(path)
+		if err != nil && !os.IsNotExist(err) {
 			return err
+		}
+		if err == nil {
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("plugin destination is not a regular file: %s", path)
+			}
+			previous.exists = true
+			previous.mode = info.Mode().Perm()
+			previous.data, err = os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+		}
+		prior = append(prior, previous)
+	}
+	for i, file := range files {
+		if err := os.WriteFile(prior[i].path, file.data, 0o644); err != nil {
+			writeErr := fmt.Errorf("write plugin file %s: %w", prior[i].path, err)
+			for j := i; j >= 0; j-- {
+				old := prior[j]
+				if !old.exists {
+					if removeErr := os.Remove(old.path); removeErr != nil && !os.IsNotExist(removeErr) {
+						writeErr = errors.Join(writeErr, fmt.Errorf("remove new plugin file %s: %w", old.path, removeErr))
+					}
+					continue
+				}
+				current, readErr := os.ReadFile(old.path)
+				if readErr == nil && bytes.Equal(current, old.data) {
+					continue
+				}
+				if restoreErr := os.WriteFile(old.path, old.data, old.mode); restoreErr != nil {
+					writeErr = errors.Join(writeErr, fmt.Errorf("restore plugin file %s: %w", old.path, restoreErr))
+				} else if modeErr := os.Chmod(old.path, old.mode); modeErr != nil {
+					writeErr = errors.Join(writeErr, fmt.Errorf("restore plugin file mode %s: %w", old.path, modeErr))
+				}
+			}
+			return writeErr
 		}
 	}
 

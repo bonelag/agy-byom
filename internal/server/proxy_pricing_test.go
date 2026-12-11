@@ -23,6 +23,9 @@ func TestProxyEstimatedCost(t *testing.T) {
 		want    float64
 	}{
 		{"configured pricing", &config.ModelPricingConfig{InputPerM: 2, OutputPerM: 4, CacheReadPerM: 0.5, CacheCreatePerM: 2.5}, 200, 0.0018},
+		{"input only", &config.ModelPricingConfig{InputPerM: 2}, 200, 0.0012},
+		{"output only", &config.ModelPricingConfig{OutputPerM: 4}, 200, 0.0004},
+		{"cache read only", &config.ModelPricingConfig{CacheReadPerM: 0.5}, 200, 0.0002},
 		{"without pricing", nil, 200, 0},
 		{"failed upstream", &config.ModelPricingConfig{InputPerM: 2, OutputPerM: 4, CacheReadPerM: 0.5}, 400, 0},
 		{"overflow", &config.ModelPricingConfig{InputPerM: 1e308}, 200, 0},
@@ -87,6 +90,26 @@ func TestProxyEstimatedCost(t *testing.T) {
 	})
 	if math.Abs(got-0.00153) > 1e-12 {
 		t.Fatalf("cacheCreate cost=%v want 0.00153", got)
+	}
+}
+
+func TestEstimatedCostWithPartialPricing(t *testing.T) {
+	usage := protocol.UsageSnapshot{InputTokens: 100, OutputTokens: 50, CacheReadTokens: 100, CacheCreationToken: 120}
+	for _, tc := range []struct {
+		name    string
+		pricing config.ModelPricingConfig
+		want    float64
+	}{
+		{"input only", config.ModelPricingConfig{InputPerM: 3}, 0.0003},
+		{"output only", config.ModelPricingConfig{OutputPerM: 15}, 0.00075},
+		{"cache read only", config.ModelPricingConfig{CacheReadPerM: 0.3}, 0.00003},
+		{"cache create only", config.ModelPricingConfig{CacheCreatePerM: 3.75}, 0.00045},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := estimatedCostUSD(&tc.pricing, usage); math.Abs(got-tc.want) > 1e-12 {
+				t.Fatalf("cost=%v want=%v", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -69,6 +69,162 @@ var runServiceCmd = func(name string, args ...string) ([]byte, error) {
 	return exec.Command(name, args...).CombinedOutput()
 }
 
+var startServiceCmd = func(name string, args ...string) error {
+	return exec.Command(name, args...).Start()
+}
+
+// ServiceInstalled reports whether an agy-byom user-level background service
+// is configured for the current OS.
+func ServiceInstalled() bool {
+	return serviceInstalledForOS(runtime.GOOS)
+}
+
+func serviceInstalledForOS(goos string) bool {
+	switch goos {
+	case "linux":
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return false
+		}
+		_, err = os.Stat(filepath.Join(home, ".config", "systemd", "user", "agy-byom.service"))
+		return err == nil
+	case "darwin":
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return false
+		}
+		_, err = os.Stat(filepath.Join(home, "Library", "LaunchAgents", launchAgentLabel+".plist"))
+		return err == nil
+	case "windows":
+		appData := strings.TrimSpace(os.Getenv("APPDATA"))
+		if appData == "" {
+			return false
+		}
+		if _, err := os.Stat(windowsServiceVBSPath(appData)); err == nil {
+			return true
+		}
+		_, err := os.Stat(filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "agy-byom.vbs"))
+		return err == nil
+	default:
+		return false
+	}
+}
+
+// RestartService restarts an installed agy-byom user-level background service
+// for the current OS. When no service is installed, it returns (false, nil).
+func RestartService() (bool, error) {
+	return restartServiceForOS(runtime.GOOS)
+}
+
+func restartServiceForOS(goos string) (bool, error) {
+	switch goos {
+	case "linux":
+		return restartSystemdUser()
+	case "darwin":
+		return restartLaunchAgent()
+	case "windows":
+		return restartWindowsStartup()
+	default:
+		return false, nil
+	}
+}
+
+func restartSystemdUser() (bool, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false, err
+	}
+	unitPath := filepath.Join(home, ".config", "systemd", "user", "agy-byom.service")
+	if _, err := os.Stat(unitPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if out, err := runServiceCmd("systemctl", "--user", "restart", "agy-byom.service"); err != nil {
+		if detail := formatServiceCmdOutput(out); detail != "" {
+			return false, fmt.Errorf("systemctl --user restart agy-byom.service failed (%w: %s)", err, detail)
+		}
+		return false, fmt.Errorf("systemctl --user restart agy-byom.service failed: %w", err)
+	}
+	return true, nil
+}
+
+func restartLaunchAgent() (bool, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false, err
+	}
+	plistPath := filepath.Join(home, "Library", "LaunchAgents", launchAgentLabel+".plist")
+	if _, err := os.Stat(plistPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	uid := strconv.Itoa(os.Getuid())
+	label := launchAgentLabelFromPlist(plistPath)
+	target := "gui/" + uid + "/" + label
+	kickOut, kickErr := runServiceCmd("launchctl", "kickstart", "-k", target)
+	if kickErr == nil {
+		return true, nil
+	}
+
+	_, _ = runServiceCmd("launchctl", "bootout", "gui/"+uid, plistPath)
+	bootOut, bootErr := runServiceCmd("launchctl", "bootstrap", "gui/"+uid, plistPath)
+	if bootErr == nil {
+		return true, nil
+	}
+
+	_, _ = runServiceCmd("launchctl", "unload", plistPath)
+	loadOut, loadErr := runServiceCmd("launchctl", "load", plistPath)
+	if loadErr == nil {
+		return true, nil
+	}
+
+	return false, fmt.Errorf(
+		"restart LaunchAgent %s failed (kickstart: %v: %s; bootstrap: %v: %s; load: %w: %s)",
+		label,
+		kickErr, formatServiceCmdOutput(kickOut),
+		bootErr, formatServiceCmdOutput(bootOut),
+		loadErr, formatServiceCmdOutput(loadOut),
+	)
+}
+
+func restartWindowsStartup() (bool, error) {
+	appData := strings.TrimSpace(os.Getenv("APPDATA"))
+	if appData == "" {
+		return false, nil
+	}
+	// Scheduled Task installs remove the legacy Startup VBS; restart the owner
+	// rather than silently treating the supervised gateway as uninstalled.
+	if _, err := os.Stat(windowsServiceVBSPath(appData)); err == nil {
+		if out, err := runServiceCmd("schtasks", "/End", "/TN", windowsTaskName); err != nil {
+			return false, fmt.Errorf("stop Windows Scheduled Task %s: %w: %s", windowsTaskName, err, formatServiceCmdOutput(out))
+		}
+		if out, err := runServiceCmd("schtasks", "/Run", "/TN", windowsTaskName); err != nil {
+			return false, fmt.Errorf("start Windows Scheduled Task %s: %w: %s", windowsTaskName, err, formatServiceCmdOutput(out))
+		}
+		return true, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	vbsPath := filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "agy-byom.vbs")
+	if _, err := os.Stat(vbsPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	// Best-effort stop any existing agy-byom.exe background serve process (excluding self)
+	// before relaunching via the Startup launcher so the new instance can bind port 24180.
+	_, _ = runServiceCmd("taskkill", "/F", "/FI", fmt.Sprintf("PID ne %d", os.Getpid()), "/IM", "agy-byom.exe")
+	if err := startServiceCmd("wscript.exe", vbsPath); err != nil {
+		return false, fmt.Errorf("relaunch Windows Startup launcher %s: %w", vbsPath, err)
+	}
+	return true, nil
+}
+
 func formatServiceCmdOutput(out []byte) string {
 	return strings.Join(strings.Fields(strings.TrimSpace(string(out))), " ")
 }

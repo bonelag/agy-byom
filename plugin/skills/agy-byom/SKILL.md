@@ -30,21 +30,25 @@ When shell access is available, all common setup and diagnostics tasks run clean
 - **Verify tool-calling compatibility**: `agy-byom test-tools --provider <id> --model <modelId> --json`
 - **ChatGPT Subscription OAuth**: `agy-byom chatgpt status --json` / `agy-byom chatgpt models --add --sync --json`
 - **Sync Antigravity (App 2.0 / IDE / CLI)**: `agy-byom sync-antigravity`
+- **Check or apply verified self-update**: `agy-byom update --check --json` and `agy-byom update --yes --json` (supports `--force` to reinstall; CLI `--repo owner/repo` allows explicit override with a security warning, whereas HTTP/Studio updates always use the build-time official repository).
 
 ## 3. UI Control Planes
 
-- **BYOM Studio Sidecar** inside Antigravity (App 2.0 / IDE, right pane) — tabs `Models`, `Usage`, `Connect`, `More`, `Advanced`. Model toggles save and apply immediately; `Connect` adds providers, ChatGPT/Kiro sign-in, and local-runtime detection. Model settings include system prompt, `compactionEffort`, `preserveReasoning` (opt-in), and per-million-token pricing (`inputPerM`, `outputPerM`, `cacheReadPerM`, `cacheCreatePerM`); `Advanced` offers redacted transfer and opt-in context-trim (`enableContextTrim`, off by default).
+- **BYOM Studio Sidecar** inside Antigravity (App 2.0 / IDE, right pane) — tabs `Models`, `Usage`, `Connect`, `More`, `Advanced`, with an `EN` | `VI` header language switcher (English default, persisted in `localStorage`). Model toggles save and apply immediately; `Connect` adds providers, ChatGPT/Kiro sign-in, and local-runtime detection. Model settings include system prompt, `compactionEffort`, `preserveReasoning` (opt-in), and per-million-token pricing (`inputPerM`, `outputPerM`, `cacheReadPerM`, `cacheCreatePerM`); `Advanced` offers redacted transfer, opt-in context-trim (`enableContextTrim`, off by default), and the **Version & updates** card (in-app confirmation modal, `update.mode: notify | off`, `update.checkIntervalHours`, always targeting the build-time official repository).
 - **Usage accounting** — **Configured Estimated Cost** and **Reference API Equivalent** are separate telemetry estimates, not invoices. Missing pricing does not mean actual cost is zero.
 - **Compaction & Thinking** — compaction stays on your selected primary model with `SkipCache: true` and configurable `compactionEffort`; official `api.anthropic.com` / Claude strips unsigned thinking blocks while compatible non-Claude backends keep them, and GPT-6.2 Codex (`gpt-6.2-astra` / `gpt-6.2-sol`) puts system instructions in a cacheable leading `developer` message.
 - **Browser Studio** — the same page at `http://127.0.0.1:24180/studio` (loopback only), for users who prefer a tab.
 
-## 4. Update Awareness
+## 4. Update Awareness & Verified Self-Updater
 
 - `byom_status` carries an `update` object (`currentVersion`, `latestVersion`, `updateAvailable`, `releaseUrl`) whenever the gateway knows about a newer release.
-- When `updateAvailable` is true, tell the user the version jump and offer the one-line update:
-  - macOS / Linux: `curl -fsSL https://raw.githubusercontent.com/minhdevtry/agy-byom/main/get.sh | bash`
-  - Windows: `irm https://raw.githubusercontent.com/minhdevtry/agy-byom/main/get.ps1 | iex`
-- `agy-byom check-update` forces an on-demand check; `AGY_BYOM_NO_UPDATE_CHECK=1` turns the check off entirely.
+- When `updateAvailable` is true, tell the user the version jump and offer the verified self-updater (or Studio **Advanced** → **Version & updates** → **Update now**):
+  - **CLI (all OSes, SHA-256 verified + plugin refresh + service restart):** `agy-byom update --yes --json` (or `agy-byom update` interactively; `--force` reinstalls)
+  - **Fresh install / fallback one-liners:**
+    - macOS / Linux: `curl -fsSL https://raw.githubusercontent.com/minhdevtry/agy-byom/main/get.sh | bash`
+    - Windows: `irm https://raw.githubusercontent.com/minhdevtry/agy-byom/main/get.ps1 | iex` (lock-safe `.old` staging for running `agy-byom.exe`)
+- `agy-byom update --check --json` (or `agy-byom check-update --json`) runs an on-demand check; `update.mode: "off"` in config/Studio or `AGY_BYOM_NO_UPDATE_CHECK=1` turns automatic checks off.
+- **Repository boundary:** HTTP updates (`POST /api/v1/update/apply` / Studio) always use the build-time official repository (`minhdevtry/agy-byom` by default, or `UPDATE_REPO` at build time) and reject repo overrides; only CLI `agy-byom update --repo owner/repo` allows an explicit override and emits a security warning. Note that `agy-byom` never patches Antigravity app files (`Antigravity.app`, `app.asar`, `language_server`), and release builds (`BUILD_ORIGIN=release`) automatically refresh an already-installed Studio plugin on `serve` startup when versions differ.
 
 ## 5. Troubleshooting & Filing a Bug Report
 
@@ -52,7 +56,7 @@ Built to help non-technical users who do not use Git or GitHub: strictly opt-in,
 
 **Step 1 — Confirm it is an `agy-byom` bug.** File only for gateway/proxy/translator errors, Antigravity sync/hook breakage, plugin/sidecar/MCP bugs, install/update failures, routing/circuit-breaker bugs, or native-model interference. When the root cause is user-side or external — provider API credits exhausted or billing limit, invalid/expired API key, upstream provider outage, local internet disconnect — explain the cause and its fix instead of filing. Done when the failure is attributed to `agy-byom` itself.
 
-**Step 2 — Check for updates first.** Read `update.updateAvailable` from `byom_status`, or run `agy-byom check-update --json`. When a newer release exists, recommend updating and retesting before filing: an outdated build is the cheapest fix.
+**Step 2 — Check for updates first.** Read `update.updateAvailable` from `byom_status`, or run `agy-byom update --check --json` (`agy-byom check-update --json`). When a newer release exists, recommend updating (`agy-byom update --yes --json`) and retesting before filing: an outdated build is the cheapest fix.
 
 **Step 3 — Auto-investigate environment & install origin.** Collect on your own, without asking the user:
 

@@ -195,6 +195,10 @@ func TestPresetWithoutDefaultModelExplainsRequirement(t *testing.T) {
 	if !errors.Is(flagErr, errSilent) || flagStderr != "" || !json.Valid([]byte(flagOut)) {
 		t.Fatalf("unexpected flag error output: err=%v stderr=%q stdout=%q", flagErr, flagStderr, flagOut)
 	}
+	commaOut, _, commaErr := runCLI(t, func() error { return cmdAddProvider([]string{"--preset", "nvidia", "--model", ",", "--json"}) })
+	if !errors.Is(commaErr, errSilent) || !strings.Contains(commaOut, "--model must contain at least one model ID") {
+		t.Fatalf("comma-only --model output = %q err = %v", commaOut, commaErr)
+	}
 }
 
 func TestSubscriptionPresetsDeclareImageInput(t *testing.T) {

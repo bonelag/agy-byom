@@ -418,3 +418,172 @@ func TestUpdateCheckerStartBackgroundDisabledDoesNothing(t *testing.T) {
 		t.Fatalf("disabled background check must not hit the network, got %d calls", calls.Load())
 	}
 }
+
+func TestNormalizeRepo(t *testing.T) {
+	valid := []string{
+		"minhdevtry/agy-byom",
+		"Owner_1/Repo-2.0",
+		"a/b",
+		"org.name/pkg_name",
+	}
+	for _, repo := range valid {
+		got, err := NormalizeRepo(repo)
+		if err != nil {
+			t.Errorf("NormalizeRepo(%q) unexpected error: %v", repo, err)
+		}
+		if got != repo {
+			t.Errorf("NormalizeRepo(%q) = %q, want %q", repo, got, repo)
+		}
+	}
+
+	invalid := []string{
+		"",
+		" ",
+		"owner",
+		"/repo",
+		"owner/",
+		"owner/repo/extra",
+		" owner/repo",
+		"owner/repo ",
+		"owner /repo",
+		"owner/repo\n",
+		"https://github.com/owner/repo",
+		"http://github.com/owner/repo",
+		"github.com/owner/repo",
+		"owner/repo?foo=bar",
+		"owner/repo#frag",
+		"../repo",
+		"owner/..",
+		"owner/a..b",
+		"a..b/repo",
+		"./repo",
+		"owner/.",
+		"owner/repo@v1",
+	}
+	for _, repo := range invalid {
+		if got, err := NormalizeRepo(repo); err == nil {
+			t.Errorf("NormalizeRepo(%q) succeeded with %q, want error", repo, got)
+		}
+	}
+}
+
+func TestReleaseAPIURLForRepoAndDefaults(t *testing.T) {
+	wantDefault := "https://api.github.com/repos/" + DefaultUpdateRepo + "/releases/latest"
+	if DefaultReleaseAPIURL != wantDefault {
+		t.Fatalf("DefaultReleaseAPIURL = %q, want %q", DefaultReleaseAPIURL, wantDefault)
+	}
+	if got := ReleaseAPIURLForRepo("acme/fork-byom"); got != "https://api.github.com/repos/acme/fork-byom/releases/latest" {
+		t.Fatalf("ReleaseAPIURLForRepo(valid) = %q", got)
+	}
+	if got := ReleaseAPIURLForRepo("https://evil.example/a/b"); got != wantDefault {
+		t.Fatalf("ReleaseAPIURLForRepo(invalid) = %q, want fallback %q", got, wantDefault)
+	}
+}
+
+func TestUpdateCheckerConfigureStopsAndRestartsBackground(t *testing.T) {
+	srv, calls := releaseServer(t, `{"tag_name":"v9.9.9"}`, 0)
+	checker := NewUpdateCheckerWithConfig("1.4.1", srv.URL, srv.Client(), 20*time.Millisecond)
+	if !checker.Enabled() {
+		t.Fatal("new checker must default to enabled=true")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	checker.StartBackground(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if calls.Load() == 0 {
+		t.Fatal("background refresher never queried the release endpoint")
+	}
+
+	// Disabling stops the background loop and clears cached state.
+	checker.Configure(time.Hour, false)
+	if checker.Enabled() {
+		t.Fatal("expected Enabled()=false after Configure(..., false)")
+	}
+	if checker.TTL() != time.Hour {
+		t.Fatalf("expected TTL=1h, got %s", checker.TTL())
+	}
+	if got := checker.Cached(); got.UpdateAvailable || got.LatestVersion != "" {
+		t.Fatalf("expected cleared cached state when disabled, got %+v", got)
+	}
+	stopped := calls.Load()
+	time.Sleep(100 * time.Millisecond)
+	if calls.Load() != stopped {
+		t.Fatalf("background refresher kept running while disabled: %d -> %d", stopped, calls.Load())
+	}
+
+	// Re-enabling restarts the previously started background loop with the new TTL.
+	checker.Configure(20*time.Millisecond, true)
+	if !checker.Enabled() {
+		t.Fatal("expected Enabled()=true after Configure(..., true)")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for calls.Load() <= stopped+1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if calls.Load() <= stopped+1 {
+		t.Fatalf("expected restarted background ticker to refresh repeatedly, calls=%d stopped=%d", calls.Load(), stopped)
+	}
+}
+
+func TestUpdateCheckerConfigureGenerationPreventsStaleOverwrite(t *testing.T) {
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var reqCount atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			close(firstStarted)
+			<-releaseFirst
+			_, _ = w.Write([]byte(`{"tag_name":"v2.0.0","html_url":"https://example.test/v2.0.0"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"tag_name":"v3.0.0","html_url":"https://example.test/v3.0.0"}`))
+	}))
+	defer srv.Close()
+
+	checker := NewUpdateCheckerWithConfig("1.4.1", srv.URL, srv.Client(), time.Hour)
+
+	staleDone := make(chan UpdateInfo, 1)
+	go func() {
+		staleDone <- checker.Refresh(context.Background())
+	}()
+	<-firstStarted
+
+	// Reconfigure while the first Refresh is in flight, then run a newer Refresh.
+	checker.Configure(30*time.Minute, true)
+	newer := checker.Refresh(context.Background())
+	if newer.LatestVersion != "3.0.0" {
+		t.Fatalf("expected newer Refresh to return 3.0.0, got %+v", newer)
+	}
+
+	// Release the stale in-flight Refresh and verify it does NOT overwrite 3.0.0.
+	close(releaseFirst)
+	<-staleDone
+
+	cached := checker.Cached()
+	if cached.LatestVersion != "3.0.0" {
+		t.Fatalf("stale Refresh overwrote newer cached state: %+v", cached)
+	}
+
+	// Also verify disabling while a Refresh is in flight prevents stale write.
+	reqCount.Store(0)
+	firstStarted = make(chan struct{})
+	releaseFirst = make(chan struct{})
+	go func() {
+		staleDone <- checker.Refresh(context.Background())
+	}()
+	<-firstStarted
+	checker.Configure(time.Hour, false)
+	close(releaseFirst)
+	<-staleDone
+	if got := checker.Cached(); got.LatestVersion != "" || got.UpdateAvailable {
+		t.Fatalf("stale Refresh populated cache after Configure(..., false): %+v", got)
+	}
+}

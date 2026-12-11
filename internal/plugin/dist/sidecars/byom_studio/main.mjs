@@ -173,6 +173,11 @@ app.api('/api/chatgpt/usage', (data) => proxyGateway('/api/v1/chatgpt/usage', {
 app.api('/api/antigravity/sync', (data) => proxyGateway('/api/v1/antigravity/sync', { method: 'POST', body: JSON.stringify(data || {}) }), 'POST');
 app.api('/api/metrics/reset', () => proxyGateway('/api/v1/metrics/reset', { method: 'POST', body: '{}' }), 'POST');
 app.api('/api/breaker/reset', () => proxyGateway('/api/v1/breaker/reset', { method: 'POST', body: '{}' }), 'POST');
-app.api('/api/update/check', () => proxyGateway('/api/v1/update/check', { method: 'POST', body: '{}' }, 10000), 'POST');
+app.api('/api/update/status', () => proxyGateway('/api/v1/update/status'), 'GET');
+app.api('/api/update/check', () => proxyGateway('/api/v1/update/check', { method: 'POST', body: '{}' }, 20000), 'POST');
+app.api('/api/update/apply', (data) => proxyGateway('/api/v1/update/apply', {
+  method: 'POST',
+  body: JSON.stringify(data || {}),
+}, 120000), 'POST');
 
 app.run();

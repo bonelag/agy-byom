@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agy-byom/internal/auth"
@@ -35,11 +36,20 @@ type Server struct {
 		acct auth.KiroAccount
 		ok   bool
 	}
-	geminiUpstreamURL string // defaults to https://generativelanguage.googleapis.com; overridable in tests
-	httpClient        *http.Client
-	startedAt         time.Time
-	mux               *http.ServeMux
-	updateChecker     *version.UpdateChecker
+	geminiUpstreamURL    string // defaults to https://generativelanguage.googleapis.com; overridable in tests
+	httpClient           *http.Client
+	startedAt            time.Time
+	mux                  *http.ServeMux
+	updateChecker        *version.UpdateChecker
+	updateInFlight       atomic.Bool
+	updateStateMu        sync.Mutex
+	lastUpdateAttemptAt  time.Time
+	lastUpdateError      string
+	lastUpdateResult     *version.ApplyResult
+	shutdownFn           func()
+	stageUpdateFn        func(context.Context, version.ApplyOptions) (version.ApplyResult, error)
+	launchFinishUpdateFn func(exe string, args []string) error
+	serviceInstalledFn   func() bool
 }
 
 func New(store *config.Store, tel *telemetry.Store) *Server {
@@ -58,6 +68,7 @@ func New(store *config.Store, tel *telemetry.Store) *Server {
 		mux:               http.NewServeMux(),
 		updateChecker:     version.NewUpdateChecker(version.Version),
 	}
+	s.updateChecker.Configure(time.Duration(cfg.Update.CheckIntervalHours)*time.Hour, cfg.Update.Mode != "off")
 	s.httpClient = &http.Client{
 		// Timeout=0 so long streaming responses are never killed mid-stream;
 		// ResponseHeaderTimeout guards stalled upstreams before first byte.
@@ -103,6 +114,9 @@ func New(store *config.Store, tel *telemetry.Store) *Server {
 
 	store.OnChange(func(next config.Config) {
 		s.guard.UpdateConfig(next.Guardrails)
+		if s.updateChecker != nil {
+			s.updateChecker.Configure(time.Duration(next.Update.CheckIntervalHours)*time.Hour, next.Update.Mode != "off")
+		}
 	})
 
 	accountsPath := auth.DefaultChatGPTAccountsPath(filepath.Dir(store.Path()))
@@ -133,6 +147,15 @@ func updateCheckAutoStartEnabled() bool {
 		return false
 	}
 	return true
+}
+
+// SetShutdownFunc registers a callback invoked asynchronously when an applied
+// update requires the running gateway process to exit (e.g., on Windows so the
+// staged helper can replace the locked executable).
+func (s *Server) SetShutdownFunc(fn func()) {
+	s.updateStateMu.Lock()
+	s.shutdownFn = fn
+	s.updateStateMu.Unlock()
 }
 
 // StartUpdateChecker starts the non-blocking background update refresher.
@@ -197,7 +220,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/presets", s.protectAdminAPI(requireMethod(http.MethodGet, func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "presets": config.ProviderPresets()})
 	})))
+	s.mux.HandleFunc("/api/v1/update/status", s.protectAdminAPI(requireMethod(http.MethodGet, s.handleUpdateStatus)))
 	s.mux.HandleFunc("/api/v1/update/check", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleUpdateCheck)))
+	s.mux.HandleFunc("/api/v1/update/apply", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleUpdateApply)))
 	s.mux.HandleFunc("/api/v1/config", s.protectAdminAPI(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:

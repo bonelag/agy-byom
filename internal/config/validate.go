@@ -223,6 +223,22 @@ func validateConfig(cfg *Config, strictSubagentEfforts bool) error {
 		return errors.New("guardrails.maxRetries must be between 0 and 5")
 	}
 
+	cfg.Update.Mode = strings.ToLower(strings.TrimSpace(cfg.Update.Mode))
+	if cfg.Update.Mode == "" {
+		cfg.Update.Mode = DefaultUpdateMode
+	}
+	switch cfg.Update.Mode {
+	case "notify", "off":
+	default:
+		return fmt.Errorf("update.mode must be %q or %q (got %q)", "notify", "off", cfg.Update.Mode)
+	}
+	if cfg.Update.CheckIntervalHours == 0 {
+		cfg.Update.CheckIntervalHours = DefaultUpdateCheckIntervalHours
+	}
+	if cfg.Update.CheckIntervalHours < MinUpdateCheckIntervalHours || cfg.Update.CheckIntervalHours > MaxUpdateCheckIntervalHours {
+		return fmt.Errorf("update.checkIntervalHours must be between %d and %d (got %d)", MinUpdateCheckIntervalHours, MaxUpdateCheckIntervalHours, cfg.Update.CheckIntervalHours)
+	}
+
 	return nil
 }
 

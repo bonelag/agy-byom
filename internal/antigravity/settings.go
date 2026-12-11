@@ -40,6 +40,12 @@ type SyncStatus struct {
 	EndpointBase    string             `json:"endpointBase"`
 }
 
+// Active reports whether Antigravity integration currently has synced gateway
+// state (any target settings file has synced models or the desktop hook is installed).
+func (s SyncStatus) Active() bool {
+	return s.InSync || len(s.SyncedKeys) > 0 || len(s.Hub.SyncedKeys) > 0 || s.IDE.InSync || s.DesktopHook.Installed
+}
+
 // HubSyncStatus reports the customModelsConfig state of the settings.json
 // read by the `agy --hub` process that the Antigravity IDE 2.9+ extension
 // spawns with --app_data_dir=antigravity.

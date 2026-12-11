@@ -321,6 +321,7 @@ async function run() {
   let finish;
   ctx.api = () => new Promise((resolve) => { finish = resolve; });
   const inFlight = importFn();
+  await Promise.resolve();
   assert.strictEqual(typeof finish, 'function');
   draft.routing.defaultModel = 'newer draft'; state.draftSeq++;
   finish({ config: { routing: { defaultModel: 'disk import' }, providers: [] } });
@@ -397,5 +398,155 @@ func TestStudioPreludeSupportsPresetAndTransferRoutes(t *testing.T) {
 		if !strings.Contains(body, mapping) {
 			t.Errorf("Studio prelude missing %s", mapping)
 		}
+	}
+}
+
+func TestStudioConfirmDialogAndAsyncDeleteSafety(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node.js is required to exercise the Studio script")
+	}
+	const script = `
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const source = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/\binit\(\);\s*$/, '');
+const confirmHits = source.match(/\bwindow\.confirm\s*\(/g) || [];
+assert.strictEqual(confirmHits.length, 1, 'only missing-DOM fallback in confirmAction may call window.confirm');
+for (const id of ['confirm-backdrop', 'confirm-title', 'confirm-msg', 'confirm-cancel', 'confirm-ok']) {
+  assert.ok(html.includes('id="' + id + '"'), 'missing modal element #' + id);
+}
+const makeEl = (id) => ({
+  id, hidden: true, textContent: '', value: '', disabled: false, inert: false,
+  attrs: {}, listeners: {},
+  addEventListener(k, fn) { (this.listeners[k] ||= []).push(fn); },
+  removeEventListener(k, fn) { this.listeners[k] = (this.listeners[k] || []).filter((f) => f !== fn); },
+  dispatch(k, ev = {}) { for (const fn of [...(this.listeners[k] || [])]) fn(ev); },
+  setAttribute(k, v) { this.attrs[k] = v; },
+  removeAttribute(k) { delete this.attrs[k]; },
+  focus() { doc.activeElement = this; },
+});
+const prevBtn = makeEl('trigger'), shell = makeEl('shell');
+const backdrop = makeEl('confirm-backdrop'), title = makeEl('confirm-title'), msg = makeEl('confirm-msg');
+const okBtn = makeEl('confirm-ok'), cancelBtn = makeEl('confirm-cancel');
+const docListeners = {};
+const doc = {
+  activeElement: prevBtn,
+  contains: () => true,
+  querySelector: (s) => ({ '.studio': shell, '#confirm-backdrop': backdrop, '#confirm-title': title, '#confirm-msg': msg, '#confirm-ok': okBtn, '#confirm-cancel': cancelBtn }[s] || null),
+  querySelectorAll: () => [],
+  addEventListener(k, fn) { (docListeners[k] ||= []).push(fn); },
+  removeEventListener(k, fn) { docListeners[k] = (docListeners[k] || []).filter((f) => f !== fn); },
+};
+const ctx = { console, setInterval: () => {}, document: doc, window: {} };
+vm.runInNewContext(source + '\nglobalThis.test = { state, confirmAction, isConfirmOpen, bindProviderEvents };', ctx);
+const { state, confirmAction, isConfirmOpen, bindProviderEvents } = ctx.test;
+async function run() {
+  // 1. OK resolves true, manages inert/aria-hidden and restores focus
+  doc.activeElement = prevBtn;
+  const p1 = confirmAction('Delete item?', 'Remove', 'Remove item');
+  assert.strictEqual(isConfirmOpen(), true);
+  assert.strictEqual(backdrop.hidden, false);
+  assert.strictEqual(shell.inert, true);
+  assert.strictEqual(title.textContent, 'Remove item');
+  assert.strictEqual(okBtn.textContent, 'Remove');
+  assert.strictEqual(doc.activeElement, cancelBtn);
+  okBtn.dispatch('click');
+  assert.strictEqual(await p1, true);
+  assert.strictEqual(isConfirmOpen(), false);
+  assert.strictEqual(backdrop.hidden, true);
+  assert.strictEqual(shell.inert, false);
+  assert.strictEqual(doc.activeElement, prevBtn);
+
+  // 2. Backdrop drag-out does NOT close; backdrop pointerdown+click DOES close false
+  const p2 = confirmAction('Confirm?');
+  backdrop.dispatch('click', { target: backdrop });
+  assert.strictEqual(isConfirmOpen(), true);
+  backdrop.dispatch('pointerdown', { target: backdrop });
+  backdrop.dispatch('click', { target: backdrop });
+  assert.strictEqual(await p2, false);
+
+  // 3. Escape closes and Concurrent call supersedes previous with false
+  const first = confirmAction('First');
+  const second = confirmAction('Second');
+  assert.strictEqual(await first, false);
+  for (const fn of [...(docListeners.keydown || [])]) fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.strictEqual(await second, false);
+
+  // 4. Stale index safety in .m-del after async await
+  const mDelBtn = makeEl('m-del');
+  const item = { dataset: { mi: '0' }, querySelector: (s) => ({ '.m-en': makeEl('en'), '.m-test': makeEl('t'), '.m-del': mDelBtn, '.model-adv': null }[s] || null) };
+  const card = { dataset: { pi: '0' }, querySelector: (s) => ({ '.p-en': makeEl('pe'), '.p-toggle': makeEl('pt'), '.p-probe': makeEl('pp'), '.p-test-tools': makeEl('ptt'), '.p-fetch-models': makeEl('pfm'), '.p-del': makeEl('pdel'), '.m-quick-id': makeEl('qi'), '.m-quick-add': makeEl('qa') }[s] || null), querySelectorAll: (s) => s === '.model-item' ? [item] : [] };
+  doc.querySelectorAll = (s) => s === '.prov-card' ? [card] : [];
+  ctx.renderProviders = () => {}; ctx.rerenderRoutingFormPreservingDrafts = () => {}; ctx.markDirty = (v) => { state.dirty = v; };
+  state.config = { providers: [{ id: 'p1', models: [{ id: 'm0' }, { id: 'm1' }] }] };
+  bindProviderEvents();
+  const delPromise = mDelBtn.onclick();
+  // Simulate array reorder while modal is open: m0 moves from index 0 to index 1
+  state.config.providers[0].models = [{ id: 'm1' }, { id: 'm0' }];
+  okBtn.dispatch('click');
+  await delPromise;
+  assert.deepStrictEqual(state.config.providers[0].models.map((m) => m.id), ['m1']);
+}
+run().catch((err) => { console.error(err); process.exitCode = 1; });
+`
+	cmd := exec.Command(node, "-e", script, "../../plugin/sidecars/byom_studio/ui.html")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Studio confirm modal behavior: %v\n%s", err, out)
+	}
+}
+
+func TestStudioModelPricingValidation(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node.js is required to exercise the Studio script")
+	}
+	script := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const start = html.indexOf('<script>');
+const end = html.lastIndexOf('</script>');
+const source = html.slice(start + 8, end).replace(/\ninit\(\);\s*$/, '\n');
+
+let toasted = [];
+let tabCalls = [];
+const doc = {
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener() {},
+  removeEventListener() {},
+};
+const ctx = { console, setInterval: () => {}, document: doc, window: {}, fetch: async () => ({ ok: true, json: async () => ({}) }) };
+vm.runInNewContext(source + '\nglobalThis.test = { state, parseModelPricing, saveConfig, setTab: () => {}, toast: (m, t) => toasted.push([m, t]) };', ctx);
+ctx.toast = (m, t) => toasted.push([m, t]);
+ctx.setTab = (...args) => tabCalls.push(args);
+const { state, parseModelPricing, saveConfig } = ctx.test;
+
+const empty = parseModelPricing(['', '', '', '']);
+assert.strictEqual(empty.ok, true);
+assert.strictEqual(empty.pricing, undefined);
+const partialIn = parseModelPricing(['3', '', '', '']);
+assert.strictEqual(partialIn.ok, true);
+assert.strictEqual(JSON.stringify(partialIn.pricing), JSON.stringify({ inputPerM: 3, outputPerM: 0, cacheReadPerM: 0 }));
+const partialOut = parseModelPricing(['', '15', '0.3', '3.75']);
+assert.strictEqual(partialOut.ok, true);
+assert.strictEqual(JSON.stringify(partialOut.pricing), JSON.stringify({ inputPerM: 0, outputPerM: 15, cacheReadPerM: 0.3, cacheCreatePerM: 3.75 }));
+assert.strictEqual(parseModelPricing(['-1', '1', '', '']).ok, false);
+assert.strictEqual(parseModelPricing(['NaN', '', '', '']).ok, false);
+assert.strictEqual(parseModelPricing(['Infinity', '', '', '']).ok, false);
+
+(async () => {
+  state.config = { providers: [], routing: {} };
+  state.pricingErrors['p::m'] = 'Pricing values must be finite numbers >= 0.';
+  const ok = await saveConfig();
+  assert.strictEqual(ok, false);
+  assert.ok(toasted.length === 1 && toasted[0][1] === 'err', 'saveConfig must show error toast on invalid pricing');
+  assert.deepStrictEqual(tabCalls, [['connect']], 'saveConfig must focus connect tab on invalid pricing');
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+`
+	cmd := exec.Command(node, "-e", script, "../../plugin/sidecars/byom_studio/ui.html")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Studio pricing validation: %v\n%s", err, out)
 	}
 }

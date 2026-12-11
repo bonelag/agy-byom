@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -155,6 +157,223 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.CheckForUpdate(ctx))
 }
 
+func (s *Server) recordUpdateOutcome(at time.Time, errMsg string, res *version.ApplyResult) {
+	s.updateStateMu.Lock()
+	s.lastUpdateAttemptAt = at
+	s.lastUpdateError = errMsg
+	if res != nil {
+		cp := *res
+		s.lastUpdateResult = &cp
+	} else {
+		s.lastUpdateResult = nil
+	}
+	s.updateStateMu.Unlock()
+}
+
+// handleUpdateStatus reports current version, build metadata, cached update
+// status, update configuration, and last apply state without network I/O.
+func (s *Server) handleUpdateStatus(w http.ResponseWriter, _ *http.Request) {
+	cfg := s.store.Get()
+
+	s.updateStateMu.Lock()
+	attemptAt := s.lastUpdateAttemptAt
+	lastErr := s.lastUpdateError
+	var lastRes *version.ApplyResult
+	if s.lastUpdateResult != nil {
+		cp := *s.lastUpdateResult
+		lastRes = &cp
+	}
+	s.updateStateMu.Unlock()
+
+	payload := map[string]any{
+		"ok":             true,
+		"currentVersion": version.Version,
+		"build":          version.CurrentBuildInfo(),
+		"update":         s.updateInfo(),
+		"config":         cfg.Update,
+		"officialRepo":   version.DefaultUpdateRepo,
+		"inProgress":     s.updateInFlight.Load(),
+		"lastError":      lastErr,
+		"lastResult":     lastRes,
+	}
+	if !attemptAt.IsZero() {
+		payload["lastAttemptAt"] = attemptAt.UTC().Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+// handleUpdateApply stages a verified release from the compiled official repo
+// and spawns the detached _finish-update helper to complete installation.
+func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	const maxUpdateApplyBodyBytes = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxUpdateApplyBodyBytes+1))
+	if err != nil || len(body) > maxUpdateApplyBodyBytes {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid or oversized update request"})
+		return
+	}
+
+	var req struct {
+		Force bool `json:"force"`
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 {
+		var rawMap map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &rawMap); err != nil || rawMap == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "request body must be a JSON object"})
+			return
+		}
+		for k := range rawMap {
+			if strings.EqualFold(k, "repository") || strings.EqualFold(k, "repo") {
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"ok":    false,
+					"error": "repository override is not permitted over HTTP; use CLI --repo",
+				})
+				return
+			}
+		}
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body: " + err.Error()})
+			return
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body: trailing data"})
+			return
+		}
+	}
+
+	if !s.updateInFlight.CompareAndSwap(false, true) {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "an update is already in progress"})
+		return
+	}
+	defer s.updateInFlight.Store(false)
+
+	targetExe, exeErr := os.Executable()
+	if exeErr == nil {
+		if abs, absErr := filepath.Abs(targetExe); absErr == nil {
+			targetExe = abs
+		}
+		if resolved, symErr := filepath.EvalSymlinks(targetExe); symErr == nil {
+			targetExe = resolved
+		}
+	}
+
+	s.updateStateMu.Lock()
+	stageFn := s.stageUpdateFn
+	launchFn := s.launchFinishUpdateFn
+	serviceInstalledFn := s.serviceInstalledFn
+	shutdownFn := s.shutdownFn
+	s.updateStateMu.Unlock()
+
+	if stageFn == nil {
+		stageFn = version.StageRelease
+	}
+	if launchFn == nil {
+		launchFn = version.StartDetached
+	}
+	if serviceInstalledFn == nil {
+		serviceInstalledFn = antigravity.ServiceInstalled
+	}
+
+	stageCtx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	defer cancel()
+
+	result, err := stageFn(stageCtx, version.ApplyOptions{
+		Repo:           version.DefaultUpdateRepo,
+		CurrentVersion: version.Version,
+		TargetBinary:   targetExe,
+		Force:          req.Force,
+	})
+	attemptAt := time.Now().UTC()
+	if err != nil {
+		s.recordUpdateOutcome(attemptAt, err.Error(), nil)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+
+	if result.UpToDate && !req.Force {
+		s.recordUpdateOutcome(attemptAt, "", &result)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"upToDate": true,
+			"result":   result,
+		})
+		return
+	}
+
+	targetBinary := strings.TrimSpace(result.BinaryPath)
+	if targetBinary == "" {
+		targetBinary = targetExe
+	}
+	if strings.TrimSpace(result.StagedPath) == "" || targetBinary == "" {
+		errMsg := "staged binary path or target binary path is empty"
+		s.recordUpdateOutcome(attemptAt, errMsg, &result)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": errMsg})
+		return
+	}
+
+	cfg := s.store.Get()
+	serviceInstalled := serviceInstalledFn()
+	helperArgs := []string{
+		"_finish-update",
+		"--staged", result.StagedPath,
+		"--target", targetBinary,
+		"--pid", strconv.Itoa(os.Getpid()),
+	}
+	if cfgPath := strings.TrimSpace(s.store.Path()); cfgPath != "" {
+		helperArgs = append(helperArgs, "--config", cfgPath)
+	}
+	if runtime.GOOS != "windows" {
+		// Give the gateway a brief window to flush its 200 OK response before
+		// systemd/launchctl restarts the service process.
+		helperArgs = append(helperArgs, "--delay-ms", "350")
+	}
+	if antigravity.GetSyncStatus(cfg).Active() {
+		helperArgs = append(helperArgs, "--sync")
+	}
+	if serviceInstalled {
+		helperArgs = append(helperArgs, "--restart")
+	}
+
+	helperExe := targetExe
+	if runtime.GOOS == "windows" {
+		// On Windows, run the staged binary itself so the running target
+		// executable unlocks once this gateway process exits.
+		helperExe = result.StagedPath
+	}
+	if helperExe == "" {
+		helperExe = result.StagedPath
+	}
+	if err := launchFn(helperExe, helperArgs); err != nil {
+		s.recordUpdateOutcome(attemptAt, err.Error(), &result)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"ok":    false,
+			"error": "failed to launch update helper: " + err.Error(),
+		})
+		return
+	}
+
+	result.NeedsRestart = true
+	s.recordUpdateOutcome(attemptAt, "", &result)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"applying":         true,
+		"currentVersion":   result.CurrentVersion,
+		"targetVersion":    result.TargetVersion,
+		"releaseUrl":       result.ReleaseURL,
+		"restartScheduled": serviceInstalled,
+	})
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	if runtime.GOOS == "windows" && shutdownFn != nil {
+		go shutdownFn()
+	}
+}
+
 func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 	// SecretString.MarshalJSON automatically masks all API keys!
 	cfg := s.store.Get()
@@ -271,7 +490,8 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 // guard so external writers (CLI config mutators, hand edits) take effect
 // without a restart and without the next Studio Save clobbering them.
 func (s *Server) handleReloadConfig(w http.ResponseWriter, _ *http.Request) {
-	if err := s.store.Load(); err != nil {
+	updated, err := s.store.Reload()
+	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, os.ErrNotExist) {
 			status = http.StatusNotFound
@@ -279,7 +499,6 @@ func (s *Server) handleReloadConfig(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, status, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	updated := s.store.Get()
 	s.guard.UpdateConfig(updated.Guardrails)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,

@@ -551,3 +551,40 @@ func TestSubagentUnsupportedEffortLoadsButCannotBeSaved(t *testing.T) {
 		t.Fatalf("corrected config could not be saved: %v", err)
 	}
 }
+
+func TestStoreReloadNotifiesListenersAndSerializes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"server":{"port":8787}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gotPorts []int
+	store.OnChange(func(cfg Config) {
+		gotPorts = append(gotPorts, cfg.Server.Port)
+	})
+
+	if err := store.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotPorts) != 0 {
+		t.Fatalf("Load() should not notify listeners, got %v", gotPorts)
+	}
+
+	if err := os.WriteFile(path, []byte(`{"server":{"port":9090}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := store.Reload()
+	if err != nil {
+		t.Fatalf("Reload() = %v", err)
+	}
+	if reloaded.Server.Port != 9090 {
+		t.Fatalf("Reload().Server.Port = %d, want 9090", reloaded.Server.Port)
+	}
+	if len(gotPorts) != 1 || gotPorts[0] != 9090 {
+		t.Fatalf("Reload() OnChange ports = %v, want [9090]", gotPorts)
+	}
+}

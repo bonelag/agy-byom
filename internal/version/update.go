@@ -12,17 +12,57 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
-
 	"time"
 )
 
-const (
-	// DefaultReleaseAPIURL is the GitHub REST endpoint for the latest release.
-	DefaultReleaseAPIURL = "https://api.github.com/repos/minhdevtry/agy-byom/releases/latest"
+// DefaultUpdateRepo is the official GitHub repository (owner/repo) used by
+// the update checker and self-updater. Custom or release builds may override it
+// at link time:
+//
+//	-ldflags="-X agy-byom/internal/version.DefaultUpdateRepo=owner/repo"
+var DefaultUpdateRepo = "minhdevtry/agy-byom"
 
+// DefaultReleaseAPIURL is the GitHub REST endpoint for the latest release,
+// derived from DefaultUpdateRepo.
+var DefaultReleaseAPIURL = ReleaseAPIURLForRepo(DefaultUpdateRepo)
+
+var strictRepoPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+// NormalizeRepo validates and returns a GitHub repository slug in strict
+// "owner/repo" form, rejecting whitespace, schemes, URLs, queries, empty
+// segments, and path traversal sequences.
+func NormalizeRepo(repo string) (string, error) {
+	if !strictRepoPattern.MatchString(repo) {
+		return "", fmt.Errorf("invalid repository %q: expected strict owner/repo", repo)
+	}
+	if strings.Contains(repo, "..") {
+		return "", fmt.Errorf("invalid repository %q: '..' is not allowed", repo)
+	}
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok || owner == "." || name == "." {
+		return "", fmt.Errorf("invalid repository %q: '.' segment is not allowed", repo)
+	}
+	return repo, nil
+}
+
+// ReleaseAPIURLForRepo returns the GitHub latest-release API endpoint for repo.
+// If repo is invalid, it falls back to the configured DefaultUpdateRepo.
+func ReleaseAPIURLForRepo(repo string) string {
+	norm, err := NormalizeRepo(repo)
+	if err != nil {
+		norm, err = NormalizeRepo(DefaultUpdateRepo)
+		if err != nil {
+			norm = "minhdevtry/agy-byom"
+		}
+	}
+	return "https://api.github.com/repos/" + norm + "/releases/latest"
+}
+
+const (
 	// UpdateCheckEnvVar disables every update check when set to a truthy value.
 	UpdateCheckEnvVar = "AGY_BYOM_NO_UPDATE_CHECK"
 
@@ -237,14 +277,18 @@ type UpdateChecker struct {
 	apiURL         string
 	currentVersion string
 	ttl            time.Duration
+	enabled        bool
+	generation     uint64
 
 	info        UpdateInfo
 	fetchedAt   time.Time
 	hasResult   bool
-	refreshMu   sync.Mutex
 	refreshDone chan struct{}
+
 	bgMu        sync.Mutex
 	bgCancel    context.CancelFunc
+	bgStarted   bool
+	bgParentCtx context.Context
 }
 
 // NewUpdateChecker returns a checker for currentVersion using the default
@@ -271,11 +315,60 @@ func NewUpdateCheckerWithConfig(currentVersion, apiURL string, client *http.Clie
 		apiURL:         apiURL,
 		currentVersion: currentVersion,
 		ttl:            ttl,
+		enabled:        true,
 	}
 }
 
 // TTL returns the cache freshness window.
-func (c *UpdateChecker) TTL() time.Duration { return c.ttl }
+func (c *UpdateChecker) TTL() time.Duration {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.ttl
+}
+
+// Enabled reports whether update checks are currently enabled on this checker.
+func (c *UpdateChecker) Enabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.enabled
+}
+
+// Configure updates the checker TTL and enabled state. A monotonic generation
+// counter ensures any stale in-flight Refresh started before Configure cannot
+// overwrite newer state. If enabled is false, any background refresher loop is
+// stopped cleanly; if enabled is true and StartBackground was previously called,
+// the background loop is restarted with the new TTL.
+func (c *UpdateChecker) Configure(ttl time.Duration, enabled bool) {
+	if ttl <= 0 {
+		ttl = DefaultUpdateCacheTTL
+	}
+	c.bgMu.Lock()
+	defer c.bgMu.Unlock()
+
+	c.mu.Lock()
+	c.generation++
+	c.ttl = ttl
+	c.enabled = enabled
+	c.refreshDone = nil
+	if !enabled {
+		c.info = UpdateInfo{}
+		c.fetchedAt = time.Time{}
+		c.hasResult = false
+	}
+	c.mu.Unlock()
+
+	if c.bgCancel != nil {
+		c.bgCancel()
+		c.bgCancel = nil
+	}
+	if enabled && c.bgStarted && !UpdateCheckDisabled() {
+		parent := c.bgParentCtx
+		if parent == nil {
+			parent = context.Background()
+		}
+		c.startBackgroundLocked(parent, ttl)
+	}
+}
 
 // Cached returns the last known update information without touching the
 // network. It always reports the current version so callers can render a
@@ -283,7 +376,7 @@ func (c *UpdateChecker) TTL() time.Duration { return c.ttl }
 func (c *UpdateChecker) Cached() UpdateInfo {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if !c.hasResult {
+	if !c.enabled || !c.hasResult {
 		return UpdateInfo{CurrentVersion: c.currentVersion}
 	}
 	return c.info
@@ -295,6 +388,9 @@ func (c *UpdateChecker) Cached() UpdateInfo {
 func (c *UpdateChecker) Stale() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if !c.enabled {
+		return false
+	}
 	if !c.hasResult {
 		return true
 	}
@@ -313,10 +409,15 @@ func (c *UpdateChecker) Refresh(ctx context.Context) UpdateInfo {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	c.refreshMu.Lock()
+	c.mu.Lock()
+	if !c.enabled {
+		cur := c.currentVersion
+		c.mu.Unlock()
+		return UpdateInfo{CurrentVersion: cur, Error: "update checks are disabled"}
+	}
 	if c.refreshDone != nil {
 		done := c.refreshDone
-		c.refreshMu.Unlock()
+		c.mu.Unlock()
 		select {
 		case <-done:
 		case <-ctx.Done():
@@ -325,21 +426,36 @@ func (c *UpdateChecker) Refresh(ctx context.Context) UpdateInfo {
 	}
 	done := make(chan struct{})
 	c.refreshDone = done
-	c.refreshMu.Unlock()
-
-	info := CheckLatest(ctx, c.client, c.apiURL, c.currentVersion)
-
-	c.mu.Lock()
-	c.info = info
-	c.fetchedAt = time.Now()
-	c.hasResult = true
+	gen := c.generation
+	client := c.client
+	apiURL := c.apiURL
+	curVer := c.currentVersion
 	c.mu.Unlock()
 
-	c.refreshMu.Lock()
-	c.refreshDone = nil
-	c.refreshMu.Unlock()
+	info := CheckLatest(ctx, client, apiURL, curVer)
+
+	c.mu.Lock()
+	if c.refreshDone == done {
+		c.refreshDone = nil
+	}
+	var out UpdateInfo
+	switch {
+	case c.generation == gen && c.enabled:
+		c.info = info
+		c.fetchedAt = time.Now()
+		c.hasResult = true
+		out = info
+	case !c.enabled:
+		out = UpdateInfo{CurrentVersion: curVer, Error: "update checks are disabled"}
+	case c.hasResult:
+		out = c.info
+	default:
+		out = UpdateInfo{CurrentVersion: curVer}
+	}
+	c.mu.Unlock()
+
 	close(done)
-	return info
+	return out
 }
 
 // RefreshIfStale refreshes only when the cached result expired. It is safe to
@@ -367,17 +483,32 @@ func (c *UpdateChecker) StartBackground(ctx context.Context) {
 	}
 
 	c.bgMu.Lock()
+	defer c.bgMu.Unlock()
+	c.bgStarted = true
+	c.bgParentCtx = ctx
 	if c.bgCancel != nil {
 		c.bgCancel()
+		c.bgCancel = nil
 	}
-	loopCtx, cancel := context.WithCancel(ctx)
+
+	c.mu.RLock()
+	enabled := c.enabled
+	ttl := c.ttl
+	c.mu.RUnlock()
+	if !enabled {
+		return
+	}
+	c.startBackgroundLocked(ctx, ttl)
+}
+
+func (c *UpdateChecker) startBackgroundLocked(parent context.Context, ttl time.Duration) {
+	loopCtx, cancel := context.WithCancel(parent)
 	c.bgCancel = cancel
-	c.bgMu.Unlock()
 
 	go func() {
 		defer cancel()
 		c.RefreshIfStale(context.Background())
-		ticker := time.NewTicker(c.ttl)
+		ticker := time.NewTicker(ttl)
 		defer ticker.Stop()
 		for {
 			select {
@@ -395,6 +526,8 @@ func (c *UpdateChecker) StopBackground() {
 	c.bgMu.Lock()
 	cancel := c.bgCancel
 	c.bgCancel = nil
+	c.bgStarted = false
+	c.bgParentCtx = nil
 	c.bgMu.Unlock()
 	if cancel != nil {
 		cancel()

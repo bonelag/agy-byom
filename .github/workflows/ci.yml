@@ -32,13 +32,15 @@ jobs:
             echo "$out"
             exit 1
           fi
-          diff -ru plugin internal/plugin/dist
+          node scripts/build_studio.mjs --check
+          diff -ru --exclude=src plugin internal/plugin/dist
       - name: Sync embedded plugin
         shell: bash
         run: |
           rm -rf internal/plugin/dist
           mkdir -p internal/plugin/dist
           cp -r plugin/. internal/plugin/dist/
+          rm -rf internal/plugin/dist/sidecars/byom_studio/src
       - name: Vet
         run: go vet ./...
       - name: Test
@@ -46,6 +48,7 @@ jobs:
       - name: JS syntax
         run: |
           node --check plugin/sidecars/byom_studio/main.mjs
+          node --check scripts/build_studio.mjs
           node --check plugin/sidecars/byom_studio/autostart.mjs
       - name: Studio autostart regression
         run: node --test tests/studio_autostart_test.mjs

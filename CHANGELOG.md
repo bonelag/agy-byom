@@ -6,6 +6,21 @@ All notable changes to **agy-byom** are documented here. Format follows
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-09
+
+### Added
+- **In-app confirm modal for BYOM Studio** ([PR #28](https://github.com/minhdevtry/agy-byom/pull/28) by [Talya1412](https://github.com/Talya1412) + follow-up hardening): Replaced webview-blocked `window.confirm` across model/provider/account deletes, redacted config import, and update apply with accessible `#confirm-backdrop` (`confirmAction`), `isConfirmOpen()` poll guards, target ID re-lookup after confirmation, `inert`/focus-trap accessibility, and `pointerdown` backdrop drag protection.
+- **Safe verified self-updater & release plugin auto-sync** (contributed via [PR #27](https://github.com/minhdevtry/agy-byom/pull/27) by [Talya1412](https://github.com/Talya1412), hardened for Mức 1 security & Windows):
+  - Added `agy-byom update` (`--check`, `--yes`/`-y`, `--force`, `--repo owner/repo` with custom-repo security warning, `--json`), compile-time official repo default (`minhdevtry/agy-byom` via `UPDATE_REPO`), fail-closed `SHA256SUMS.txt` single-pass streaming verification, detached `_finish-update` helper (`install-plugin --if-installed`, `sync-antigravity` with `--config` forwarding, and `antigravity.RestartService()`), and release startup plugin auto-sync (`syncInstalledPluginOnStartup`).
+  - Added loopback admin endpoints `GET /api/v1/update/status` and `POST /api/v1/update/apply` (rejecting HTTP `repository`/`repo` overrides with 400 and concurrent applies with 409; flushing 200 OK before Unix restart and reporting accurate `restartScheduled`), `update.mode: notify | off` + `checkIntervalHours`, and the compact `Version & updates` card in BYOM Studio.
+- **Modular bilingual BYOM Studio (EN/VI, English default)** (contributed via [PR #27](https://github.com/minhdevtry/agy-byom/pull/27) by [Talya1412](https://github.com/Talya1412), refactored into semantic source files):
+  - Extracted `plugin/sidecars/byom_studio/src/{en.json,vi.json,ui.tmpl.html}` compiled via zero-dependency `scripts/build_studio.mjs` (`616` verified semantic keys, excluding `src/` from `internal/plugin/dist/` and installed plugins), header `EN | VI` switcher, natural Vietnamese aligned with `README.vi.md`, and offline/online re-rendering while preserving `(Codex OAuth works on Free plans)`.
+
+### Fixed
+- **PR #27 salvaged fixes & Windows upgrade hardening** ([PR #27](https://github.com/minhdevtry/agy-byom/pull/27)):
+  - Prioritized embedded plugin assets on `release` builds (`cliBuildOrigin != "release"`), rolled back partial `syncPluginFiles` failures cleanly, skipped `sidecars/byom_studio/src` on source installs, serialized `Store.Reload()` under `writeMu` notifying `OnChange` listeners, rejected empty comma-only `--model ","`, and added partial pricing tests plus Studio `parseModelPricing` validation blocking saves to the `Connect` tab.
+  - Handled locked running `.exe` and consecutive `.old.<timestamp>` backups in `swap_windows.go` and `get.ps1`, added `CleanupStaleUpdateFiles` and symlink target resolution, and explicitly documented that `agy-byom` never patches Antigravity app files (`Antigravity.app`, `app.asar`, `language_server`).
+
 ## [1.5.1] - 2026-12-08
 
 ### Added

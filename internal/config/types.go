@@ -19,6 +19,7 @@ type Config struct {
 	Routing       RoutingConfig     `json:"routing"`
 	Guardrails    GuardrailConfig   `json:"guardrails"`
 	Antigravity   AntigravityConfig `json:"antigravity"`
+	Update        UpdateConfig      `json:"update"`
 	UpdatedAt     time.Time         `json:"updatedAt,omitempty"`
 }
 
@@ -191,6 +192,18 @@ type AntigravityConfig struct {
 	EnableContextTrim  bool     `json:"enableContextTrim,omitempty"`
 }
 
+const (
+	DefaultUpdateMode               = "notify"
+	DefaultUpdateCheckIntervalHours = 6
+	MinUpdateCheckIntervalHours     = 1
+	MaxUpdateCheckIntervalHours     = 168
+)
+
+type UpdateConfig struct {
+	Mode               string `json:"mode"`
+	CheckIntervalHours int    `json:"checkIntervalHours"`
+}
+
 // IsSubagentEffortSupported reports whether a normalized subagent effort can be applied.
 func IsSubagentEffortSupported(effort string) bool {
 	switch effort {
@@ -245,6 +258,10 @@ func DefaultConfig() Config {
 		Antigravity: AntigravityConfig{
 			ExposeTierAliases: false,
 			ModelPrefix:       "",
+		},
+		Update: UpdateConfig{
+			Mode:               DefaultUpdateMode,
+			CheckIntervalHours: DefaultUpdateCheckIntervalHours,
 		},
 	}
 }
