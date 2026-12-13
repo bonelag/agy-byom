@@ -200,3 +200,36 @@ func TestParametersJsonSchemaAndModelRoleFunctionResponse(t *testing.T) {
 		t.Fatalf("expected paired tool_result in user role, got %+v", out.Messages[2].Content)
 	}
 }
+
+func TestSanitizeToolPairsDemotesDuplicateToolResult(t *testing.T) {
+	messages := []AnthropicMessage{
+		{
+			Role: "assistant",
+			Content: []AnthropicContentBlock{
+				{Type: "tool_use", ID: "call_1", Name: "lookup", Input: map[string]any{"q": "a"}},
+			},
+		},
+		{
+			Role: "user",
+			Content: []AnthropicContentBlock{
+				{Type: "tool_result", ToolUseID: "call_1", Content: "first result"},
+				{Type: "tool_result", ToolUseID: "call_1", Content: "duplicate result"},
+			},
+		},
+	}
+
+	out := sanitizeToolPairs(messages)
+	if len(out) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(out))
+	}
+	userBlocks := out[1].Content
+	if len(userBlocks) != 2 {
+		t.Fatalf("expected 2 content blocks in user message, got %d: %+v", len(userBlocks), userBlocks)
+	}
+	if userBlocks[0].Type != "tool_result" || userBlocks[0].ToolUseID != "call_1" || userBlocks[0].Content != "first result" {
+		t.Fatalf("first tool_result must be kept verbatim, got %+v", userBlocks[0])
+	}
+	if userBlocks[1].Type != "text" || !strings.HasPrefix(userBlocks[1].Text, "[Earlier tool result]\n") || !strings.Contains(userBlocks[1].Text, "duplicate result") {
+		t.Fatalf("duplicate tool_result must be demoted to [Earlier tool result] text, got %+v", userBlocks[1])
+	}
+}

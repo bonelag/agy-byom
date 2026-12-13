@@ -109,10 +109,17 @@ func TestStageReleaseRawBinaryAndSwap(t *testing.T) {
 
 	dir := t.TempDir()
 	targetBin := filepath.Join(dir, "agy-byom")
+	if runtime.GOOS == "windows" {
+		targetBin += ".exe"
+	}
 	if err := os.WriteFile(targetBin, []byte("old-binary"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
+	targetBin, err := filepath.EvalSymlinks(targetBin)
+	if err != nil {
+		t.Fatal(err)
+	}
 	res, err := StageRelease(context.Background(), ApplyOptions{
 		CurrentVersion: "1.5.1",
 		TargetBinary:   targetBin,

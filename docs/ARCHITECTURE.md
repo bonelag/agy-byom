@@ -31,7 +31,7 @@
 ### B. CloudCode & AICode Interception (`internal/server/cloudcode.go`)
 
 - Only three metadata endpoints are augmented so Antigravity displays BYOM models alongside native models without binary patching:
-  - `POST /v1internal:fetchAvailableModels` → `InjectBYOMModelsIntoCatalog` (sets `recommended: true` and pads catalog `maxTokens` with Antigravity's 40K host output reserve)
+  - `POST /v1internal:fetchAvailableModels` → `InjectBYOMModelsIntoCatalog` (sets `recommended: true`, pads catalog `maxTokens` with Antigravity's 40K host output reserve, and injects per-model `modelExperiments.experiments["CASCADE_USE_EXPERIMENT_CHECKPOINTER"]` aligned to each model's `contextWindow`)
   - `POST /v1internal:listExperiments` → `InjectOrchestratorRolesIntoExperiments` (injects BYOM models into both `orchestrators` and `executors`, respecting per-model `roles` filters)
   - `GET /v1alpha:fetchConfig` (AICode Mendel) → `InjectOrchestratorRolesIntoAICodeConfig`
 - All other CloudCode/AICode traffic—including every prompt sent to native Google/Claude/GPT models—is forwarded via `handleUpstreamPassthrough` with the session's own OAuth headers. On `POST` `:generateContent`, `:streamGenerateContent`, and `:countTokens`, `sanitizeCloudCodeRequestBody` strips only legacy BYOM-synthetic `thoughtSignature` markers (fail-open; genuine native Google signatures and untouched bodies pass through byte-for-byte).

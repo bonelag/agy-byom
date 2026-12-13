@@ -213,7 +213,16 @@
     gap: 8px;
     min-width: 0;
   }
+  .studio-logo {
+    display: block;
+    flex: none;
+    width: 18px;
+    height: 18px;
+  }
   .studio-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     margin: 0;
     font-size: var(--text-base);
     font-weight: 600;
@@ -1389,7 +1398,7 @@
 <div class="studio">
   <header class="header">
     <div class="header-row">
-      <h1 class="studio-title" data-i18n="nav.title">BYOM Studio</h1>
+      <h1 class="studio-title"><img class="studio-logo" src="data:image/png;base64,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" width="18" height="18" alt="" aria-hidden="true" /><span data-i18n="nav.title">BYOM Studio</span></h1>
       <div class="header-actions">
         <span class="live" id="status-pill" role="status" title="Connecting to BYOM gateway…">
           <span class="live-dot" aria-hidden="true"></span>
@@ -1578,6 +1587,7 @@
             <option value="openai-responses">OpenAI (Responses API / GPT-5+)</option>
             <option value="anthropic">Anthropic Messages API (/v1/messages)</option>
             <option value="openrouter">OpenRouter (openrouter.ai/api/v1)</option>
+            <option value="aimlapi">AI/ML API (api.aimlapi.com/v1)</option>
             <option value="deepseek">DeepSeek (api.deepseek.com/v1)</option>
             <option value="groq">Groq (api.groq.com/openai/v1)</option>
             <option value="together">Together AI</option>
@@ -1820,6 +1830,17 @@
         </div>
       </div>
 
+      <div class="card" id="outbound-proxy-card">
+        <div class="ch"><span class="ch-title" data-i18n="outbound_proxy.title">Outbound proxy</span></div>
+        <div class="grid-1">
+          <div class="field">
+            <label for="srv-proxy-url" data-i18n="outbound_proxy.label">Proxy URL (optional)</label>
+            <input type="text" id="srv-proxy-url" placeholder="http://127.0.0.1:7890 or socks5h://127.0.0.1:1080" autocomplete="off" spellcheck="false" />
+            <div class="mut" style="margin-top:4px;" data-i18n="outbound_proxy.help">Supports http://, https://, socks5://, and socks5h://. Leave blank to use HTTP_PROXY / HTTPS_PROXY. Loopback destinations always connect directly. Changes apply on save.</div>
+          </div>
+        </div>
+      </div>
+
       <div class="card" id="transfer-card">
         <div class="ch"><span class="ch-title" data-i18n="transfer.title">Redacted configuration transfer</span></div>
         <div class="mut" style="margin-bottom:8px;" data-i18n="transfer.desc">Credential values are cleared in exports. Existing secrets are preserved only when importing matching providers at the same origin.</div>
@@ -2019,6 +2040,8 @@ const I18N = {
     "catalog.empty_search": "No models match this search.",
     "catalog.empty_title": "No models added yet",
     "catalog.enable_aria": "Enable {model} on {provider}",
+    "catalog.hidden_badge": "Hidden",
+    "catalog.hidden_title": "Hidden from Antigravity model picker & discovery (routing/fallback only)",
     "catalog.open_connect": "Open Connect",
     "catalog.pending": "Pending",
     "catalog.provider_off": "Provider off",
@@ -2081,10 +2104,13 @@ const I18N = {
     "model.alias": "Alias",
     "model.all_added_toast": "All discovered models already added.",
     "model.already_exists": "Model {id} already exists.",
+    "model.badge_hidden": "hidden",
     "model.badge_reasoning": "reasoning",
     "model.badge_vision": "vision",
     "model.budget_tokens": "Budget tokens (if enabled)",
     "model.cap_executor": "Executor",
+    "model.cap_hidden": "Hidden (routing-only)",
+    "model.cap_hidden_title": "Keep enabled for routing/fallback without exposing in Antigravity picker or model discovery",
     "model.cap_image": "Image",
     "model.cap_orchestrator": "Orchestrator",
     "model.cap_preserve_reasoning": "Preserve reasoning_content",
@@ -2140,6 +2166,9 @@ const I18N = {
     "nav.theme_override": "Theme override: {mode} (click to follow host)",
     "nav.title": "BYOM Studio",
     "nav.usage": "Usage",
+    "outbound_proxy.help": "Supports http://, https://, socks5://, and socks5h://. Leave blank to use HTTP_PROXY / HTTPS_PROXY. Loopback destinations always connect directly. Changes apply on save.",
+    "outbound_proxy.label": "Proxy URL (optional)",
+    "outbound_proxy.title": "Outbound proxy",
     "provider.account_id_label": "Account ID (replaces {token})",
     "provider.account_id_placeholder": "Account ID",
     "provider.add_btn": "Add provider",
@@ -2637,6 +2666,8 @@ const I18N = {
     "catalog.empty_search": "Không có model nào khớp từ khóa tìm kiếm.",
     "catalog.empty_title": "Chưa có model nào",
     "catalog.enable_aria": "Bật {model} trên {provider}",
+    "catalog.hidden_badge": "Ẩn",
+    "catalog.hidden_title": "Ẩn khỏi danh sách chọn model & discovery của Antigravity (chỉ dùng cho routing/fallback)",
     "catalog.open_connect": "Mở Kết nối",
     "catalog.pending": "Chờ áp dụng",
     "catalog.provider_off": "Provider đang tắt",
@@ -2699,10 +2730,13 @@ const I18N = {
     "model.alias": "Alias",
     "model.all_added_toast": "Tất cả model tìm thấy đã được thêm.",
     "model.already_exists": "Model {id} đã tồn tại.",
+    "model.badge_hidden": "ẩn",
     "model.badge_reasoning": "reasoning",
     "model.badge_vision": "vision",
     "model.budget_tokens": "Budget tokens (nếu bật)",
     "model.cap_executor": "Executor",
+    "model.cap_hidden": "Ẩn (chỉ routing)",
+    "model.cap_hidden_title": "Giữ bật cho routing/fallback nhưng không hiện trong danh sách chọn model hoặc discovery của Antigravity",
     "model.cap_image": "Hình ảnh",
     "model.cap_orchestrator": "Orchestrator",
     "model.cap_preserve_reasoning": "Giữ reasoning_content",
@@ -2758,6 +2792,9 @@ const I18N = {
     "nav.theme_override": "Giao diện ghi đè: {mode} (bấm để theo hệ thống)",
     "nav.title": "BYOM Studio",
     "nav.usage": "Thống kê",
+    "outbound_proxy.help": "Hỗ trợ http://, https://, socks5:// và socks5h://. Để trống để dùng HTTP_PROXY / HTTPS_PROXY. Các địa chỉ loopback luôn kết nối trực tiếp. Thay đổi có hiệu lực khi lưu.",
+    "outbound_proxy.label": "URL proxy (không bắt buộc)",
+    "outbound_proxy.title": "Proxy kết nối ra ngoài",
     "provider.account_id_label": "Account ID (thay cho {token})",
     "provider.account_id_placeholder": "Account ID",
     "provider.add_btn": "Thêm provider",
@@ -3987,7 +4024,7 @@ function renderAll(isBackgroundPoll = false) {
       a: state.config.antigravity,
       u: state.config.update,
       p: (state.config.providers || []).map((p) => [p.id, p.name, p.enabled, p.api, p.auth, p.accountId, p.baseUrl,
-        (p.models || []).map((m) => [m.id, m.name, m.enabled, m.inputs, m.reasoning, m.thinking, m.preserveReasoning, m.compactionEffort, m.systemPrompt, m.pricing])]),
+        (p.models || []).map((m) => [m.id, m.name, m.enabled, !!m.hidden, m.inputs, m.reasoning, m.thinking, m.preserveReasoning, m.compactionEffort, m.systemPrompt, m.pricing])]),
     });
     if (!formBusy && (!isBackgroundPoll || formSig !== state.lastFormSig)) {
       state.lastFormSig = formSig;
@@ -4064,7 +4101,7 @@ function renderModelCatalog() {
       const label = prefix + displayName;
       const labelOwners = providers.flatMap((provider) =>
         provider.enabled
-          ? (provider.models || []).filter((model) => model.enabled && (prefix + (model.name || model.id)) === label)
+          ? (provider.models || []).filter((model) => model.enabled && !model.hidden && (prefix + (model.name || model.id)) === label)
           : []
       );
       const currentlySynced = syncKeys.includes(label);
@@ -4081,6 +4118,9 @@ function renderModelCatalog() {
           (willRemoveFromSync ? '<span class="badge b-warn">' + esc(t('catalog.pending')) + '</span>' : '');
       } else if (!m.enabled) {
         statusBadge = willRemoveFromSync ? '<span class="badge b-warn">' + esc(t('catalog.pending')) + '</span>' : '';
+      } else if (m.hidden) {
+        statusBadge = '<span class="badge b-gray" title="' + esc(t('catalog.hidden_title')) + '">' + esc(t('catalog.hidden_badge')) + '</span>' +
+          (willRemoveFromSync ? '<span class="badge b-warn">' + esc(t('catalog.pending')) + '</span>' : '');
       } else if (!state.dirty && labelOwners.length > 1) {
         statusBadge = '<span class="badge b-warn" title="' + esc(t('catalog.duplicate_name_title')) + '">' + esc(t('catalog.duplicate_name')) + '</span>';
       } else if (state.dirty || !currentlySynced) {
@@ -5035,6 +5075,7 @@ function renderModelRow(p, m, mi) {
   const mode = m.thinking?.mode || (m.reasoning ? 'anthropic-adaptive' : 'off');
   const pills =
     '<span class="badge b-gray">' + fmt(m.contextWindow || 0) + '</span>' +
+    (m.hidden ? '<span class="badge b-gray">' + esc(t('model.badge_hidden')) + '</span>' : '') +
     (m.reasoning ? '<span class="badge b-gray">' + esc(t('model.badge_reasoning')) + '</span>' : '') +
     ((m.inputs || []).includes('image') ? '<span class="badge b-gray">' + esc(t('model.badge_vision')) + '</span>' : '');
   const testRes = test
@@ -5089,6 +5130,7 @@ function renderModelRow(p, m, mi) {
           '<label class="pill-chk"><input type="checkbox" class="m-in-vid" ' + ((m.inputs || []).includes('video') ? 'checked' : '') + ' /> ' + esc(t('model.cap_video')) + '</label>' +
           '<label class="pill-chk"><input type="checkbox" class="m-tools" ' + (m.supportsTools !== false ? 'checked' : '') + ' /> ' + esc(t('model.cap_tools')) + '</label>' +
           '<label class="pill-chk"><input type="checkbox" class="m-preserve-reasoning" ' + (m.preserveReasoning ? 'checked' : '') + ' /> ' + esc(t('model.cap_preserve_reasoning')) + '</label>' +
+          '<label class="pill-chk" title="' + esc(t('model.cap_hidden_title')) + '"><input type="checkbox" class="m-hidden" ' + (m.hidden ? 'checked' : '') + ' /> ' + esc(t('model.cap_hidden')) + '</label>' +
           '<label class="pill-chk"><input type="checkbox" class="m-role-orch" ' + (!m.roles?.length || m.roles.includes('orchestrator') ? 'checked' : '') + ' /> ' + esc(t('model.cap_orchestrator')) + '</label>' +
           '<label class="pill-chk"><input type="checkbox" class="m-role-exec" ' + (!m.roles?.length || m.roles.includes('executor') ? 'checked' : '') + ' /> ' + esc(t('model.cap_executor')) + '</label>' +
         '</div>' +
@@ -5222,6 +5264,7 @@ function bindProviderEvents() {
       m.inputs = ins.length ? ins : ['text'];
       m.supportsTools = box.querySelector('.m-tools').checked;
       m.preserveReasoning = !!box.querySelector('.m-preserve-reasoning')?.checked;
+      m.hidden = !!box.querySelector('.m-hidden')?.checked;
       m.systemPrompt = box.querySelector('.m-system-prompt').value;
       m.compactionEffort = box.querySelector('.m-compaction-effort').value;
       const priceKey = p.id + '::' + m.id;
@@ -5619,6 +5662,7 @@ function renderRoutingForm() {
   $('#gd-breaker-cooldown').value = gd.breakerCooldownSec ?? 30;
   $('#gd-retries').value = gd.maxRetries ?? 1;
   $('#srv-port').value = srv.port ?? 24180;
+  if ($('#srv-proxy-url')) $('#srv-proxy-url').value = srv.proxyUrl || '';
   $('#srv-allow-lan').checked = !!srv.allowInsecureLan;
 
   $('#agy-settings-path').value = agy.settingsPath || '';
@@ -5863,6 +5907,7 @@ function collectRoutingAndSync() {
   gd.maxRetries = Number($('#gd-retries').value) || 0;
 
   state.config.server.port = Number($('#srv-port').value) || 24180;
+  if ($('#srv-proxy-url')) state.config.server.proxyUrl = $('#srv-proxy-url').value.trim();
   state.config.server.allowInsecureLan = $('#srv-allow-lan').checked;
   state.config.antigravity.settingsPath = $('#agy-settings-path').value.trim();
   state.config.antigravity.modelPrefix = $('#agy-prefix').value.trim();
@@ -6444,6 +6489,7 @@ function addProviderPreset(kind) {
     anthropic: { id: 'anthropic-' + n, name: 'Anthropic ' + n, api: 'anthropic-messages', auth: 'apiKey', baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' },
     openai: { id: 'openai-' + n, name: 'OpenAI ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4.1' },
     'openai-responses': { id: 'openai-resp-' + n, name: 'OpenAI Responses ' + n, api: 'openai-responses', auth: 'bearer', baseUrl: 'https://api.openai.com/v1', model: 'gpt-5.4' },
+    aimlapi: { id: 'aimlapi-' + n, name: 'AI/ML API ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://api.aimlapi.com/v1', model: 'anthropic/claude-sonnet-4.6', reasoning: true, contextWindow: 200000, maxTokens: 64000 },
     openrouter: { id: 'openrouter-' + n, name: 'OpenRouter ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4.5' },
     deepseek: { id: 'deepseek-' + n, name: 'DeepSeek ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
     groq: { id: 'groq-' + n, name: 'Groq ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },

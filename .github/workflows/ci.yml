@@ -32,15 +32,8 @@ jobs:
             echo "$out"
             exit 1
           fi
-          node scripts/build_studio.mjs --check
           diff -ru --exclude=src plugin internal/plugin/dist
-      - name: Sync embedded plugin
-        shell: bash
-        run: |
-          rm -rf internal/plugin/dist
-          mkdir -p internal/plugin/dist
-          cp -r plugin/. internal/plugin/dist/
-          rm -rf internal/plugin/dist/sidecars/byom_studio/src
+          node scripts/build_studio.mjs --check
       - name: Vet
         run: go vet ./...
       - name: Test

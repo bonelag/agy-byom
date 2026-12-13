@@ -31,11 +31,12 @@
 | `agy-byom check-update --json` | On-demand GitHub Releases update check |
 | `agy-byom detect-local --add --sync --json` | Detect and add local Ollama / LM Studio / vLLM / llama.cpp |
 | `agy-byom add-provider --preset <id> --api-key-env <VAR> --model <id> --sync --json` | Add a provider without putting secrets in shell history |
+| `agy-byom settings --hide <provider>/<model> --fallback-on-statuses 402 --sync --json` | Hide quota-pool models from the picker, extend fallback statuses, or set `--proxy-url` |
 | `agy-byom test-tools --provider <id> --model <id> --json` | Verify tool-calling compatibility |
 | `agy-byom chatgpt status --json` | ChatGPT Subscription pool health and quotas |
 | `agy-byom sync-antigravity` | Re-apply integration across App 2.0, IDE, and CLI |
 
-Supported `--preset` values: `anthropic`, `openai`, `openai-responses`, `openrouter`, `deepseek`, `groq`, `together`, `fireworks`, `gemini`, `qwen`, `zai`, `kimi`, `kiro`, `ollama`, `lmstudio`, `chatgpt`.
+Supported `--preset` values: `anthropic`, `openai`, `openai-responses`, `openrouter`, `aimlapi`, `deepseek`, `groq`, `together`, `fireworks`, `gemini`, `qwen`, `zai`, `kimi`, `kiro`, `ollama`, `lmstudio`, `chatgpt`.
 
 ## Bug-report playbook (5 steps, strictly opt-in)
 

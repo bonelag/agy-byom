@@ -359,8 +359,27 @@ var kiroRefreshURL = func(region string) string {
 	return "https://prod." + region + ".auth.desktop.kiro.dev/refreshToken"
 }
 
-// kiroHTTP is the client used for sign-in/management calls.
-var kiroHTTP = &http.Client{Timeout: 30 * time.Second}
+// kiroHTTP is the client used for sign-in/management calls. The gateway
+// swaps in its outbound transport (SetKiroTransport) so server.proxyUrl
+// applies here too.
+var (
+	kiroHTTPMu sync.RWMutex
+	kiroHTTP   = &http.Client{Timeout: 30 * time.Second}
+)
+
+// SetKiroTransport routes Kiro sign-in, refresh and management calls through
+// rt. nil restores the default transport.
+func SetKiroTransport(rt http.RoundTripper) {
+	kiroHTTPMu.Lock()
+	kiroHTTP = &http.Client{Timeout: 30 * time.Second, Transport: rt}
+	kiroHTTPMu.Unlock()
+}
+
+func kiroClient() *http.Client {
+	kiroHTTPMu.RLock()
+	defer kiroHTTPMu.RUnlock()
+	return kiroHTTP
+}
 
 // refreshKiro refreshes a sign-in's token and keeps the new one where the old
 // one was.
@@ -514,7 +533,7 @@ func kiroPost(ctx context.Context, u, contentType string, body []byte, headers m
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	res, err := kiroHTTP.Do(req)
+	res, err := kiroClient().Do(req)
 	if err != nil {
 		return fmt.Errorf("refreshing Kiro's sign-in: %w", err)
 	}
@@ -557,7 +576,7 @@ func kiroManagement(ctx context.Context, region string, a KiroAuth, method strin
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	res, err := kiroHTTP.Do(req)
+	res, err := kiroClient().Do(req)
 	if err != nil {
 		return err
 	}
@@ -595,7 +614,7 @@ func kiroProfile(ctx context.Context, c kiroCred) (string, error) {
 		KiroAuth{Token: c.access, TokenType: "API_KEY"}.Header(req.Header)
 		req.Header.Set("Content-Type", "application/x-amz-json-1.0")
 		req.Header.Set("X-Amz-Target", "AmazonCodeWhispererService.GetProfile")
-		res, err := kiroHTTP.Do(req)
+		res, err := kiroClient().Do(req)
 		if err != nil {
 			return "", err
 		}

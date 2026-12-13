@@ -47,10 +47,14 @@ func AnthropicUnaryToGemini(resp *AnthropicResponse, modelLabel string, extras .
 				args = m
 			}
 			args = NormalizeOutgoingToolCall(b.Name, args, toolCtx)
+			callID := strings.TrimSpace(b.ID)
+			if callID == "" {
+				callID = deterministicToolID(0, len(parts), len(parts), b.Name)
+			}
 			parts = append(parts, GeminiPart{
 				ThoughtSignature: PlaceholderThoughtSignature,
 				FunctionCall: &GeminiFunctionCall{
-					ID:   b.ID,
+					ID:   callID,
 					Name: b.Name,
 					Args: args,
 				},
@@ -92,12 +96,15 @@ func StreamAnthropicToGemini(
 	var usage UsageSnapshot
 
 	type activeTool struct {
+		index       int
+		seq         int
 		id          string
 		name        string
 		initialArgs map[string]any
 		buf         strings.Builder
 	}
 	activeTools := make(map[int]*activeTool)
+	toolSeq := 0
 	thinkingSigs := make(map[int]*strings.Builder)
 	thinkingText := make(map[int]*strings.Builder)
 	blockTypes := make(map[int]string)
@@ -113,6 +120,10 @@ func StreamAnthropicToGemini(
 			args = tool.initialArgs
 		}
 		args = NormalizeOutgoingToolCall(tool.name, args, toolCtx)
+		callID := strings.TrimSpace(tool.id)
+		if callID == "" {
+			callID = deterministicToolID(0, tool.index, tool.seq, tool.name)
+		}
 		return emitChunk(&GeminiResponse{
 			ResponseID:   usage.ResponseID,
 			ModelVersion: modelLabel,
@@ -123,7 +134,7 @@ func StreamAnthropicToGemini(
 					Parts: []GeminiPart{{
 						ThoughtSignature: PlaceholderThoughtSignature,
 						FunctionCall: &GeminiFunctionCall{
-							ID:   tool.id,
+							ID:   callID,
 							Name: tool.name,
 							Args: args,
 						},
@@ -208,10 +219,13 @@ func StreamAnthropicToGemini(
 						initArgs = m
 					}
 					activeTools[ev.Index] = &activeTool{
+						index:       ev.Index,
+						seq:         toolSeq,
 						id:          ev.ContentBlock.ID,
 						name:        ev.ContentBlock.Name,
 						initialArgs: initArgs,
 					}
+					toolSeq++
 				} else if ev.ContentBlock.Type == "thinking" && ev.ContentBlock.Signature != "" {
 					sb, ok := thinkingSigs[ev.Index]
 					if !ok {

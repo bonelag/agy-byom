@@ -260,6 +260,11 @@ func cmdAddProvider(args []string) error {
 	ctxWindowFlag := fs.Int("context", 0, "Context window tokens")
 	maxTokFlag := fs.Int("max-tokens", 0, "Max output tokens")
 	rolesFlag := fs.String("roles", "", "Comma-separated roles: orchestrator,executor (default: both)")
+	reasoningFlag := fs.String("reasoning", "", "Reasoning support: auto|on|off (default: auto)")
+	effortsFlag := fs.String("efforts", "", "Comma-separated thinking levels: minimal,low,medium,high,xhigh,max,ultra")
+	defaultEffortFlag := fs.String("default-effort", "", "Default thinking level (must be in --efforts when set)")
+	thinkingModeFlag := fs.String("thinking-mode", "", "Thinking mode: enabled|off|anthropic-adaptive")
+	hiddenFlag := fs.Bool("hidden", false, "Keep the models routable but hide them from the Antigravity picker")
 	syncFlag := fs.Bool("sync", false, "Apply Antigravity sync after saving")
 	jsonOut := fs.Bool("json", false, "Emit JSON output")
 	if err := fs.Parse(args); err != nil {
@@ -340,6 +345,49 @@ func cmdAddProvider(args []string) error {
 		}
 	}
 
+	reasoningMode := strings.ToLower(strings.TrimSpace(*reasoningFlag))
+	switch reasoningMode {
+	case "", "auto", "on", "off":
+	default:
+		return fail(fmt.Errorf("--reasoning must be auto, on or off (got %q)", *reasoningFlag))
+	}
+	var efforts []string
+	validEfforts := map[string]bool{"minimal": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true, "ultra": true}
+	seenEfforts := map[string]bool{}
+	for _, e := range strings.Split(*effortsFlag, ",") {
+		lvl := strings.ToLower(strings.TrimSpace(e))
+		if lvl == "" {
+			continue
+		}
+		if !validEfforts[lvl] {
+			return fail(fmt.Errorf("--efforts contains unknown level %q", e))
+		}
+		if !seenEfforts[lvl] {
+			seenEfforts[lvl] = true
+			efforts = append(efforts, lvl)
+		}
+	}
+	defaultEffort := strings.ToLower(strings.TrimSpace(*defaultEffortFlag))
+	if defaultEffort != "" && !validEfforts[defaultEffort] {
+		return fail(fmt.Errorf("--default-effort must be one of minimal,low,medium,high,xhigh,max,ultra (got %q)", *defaultEffortFlag))
+	}
+	if defaultEffort != "" && len(efforts) > 0 && !seenEfforts[defaultEffort] {
+		return fail(fmt.Errorf("--default-effort %q is not listed in --efforts", defaultEffort))
+	}
+	// Without --efforts the model keeps the implicit low,medium,high ladder, so
+	// the default must sit on that ladder too.
+	if defaultEffort != "" && len(efforts) == 0 && defaultEffort != "low" && defaultEffort != "medium" && defaultEffort != "high" {
+		return fail(fmt.Errorf("--default-effort %q needs --efforts that includes it (default efforts are low,medium,high)", defaultEffort))
+	}
+	thinkingMode := strings.ToLower(strings.TrimSpace(*thinkingModeFlag))
+	if thinkingMode != "" && thinkingMode != "enabled" && thinkingMode != "off" && thinkingMode != "anthropic-adaptive" {
+		return fail(fmt.Errorf("--thinking-mode must be enabled, off or anthropic-adaptive (got %q)", *thinkingModeFlag))
+	}
+
+	if reasoningMode == "off" && (len(efforts) > 0 || defaultEffort != "" || thinkingMode != "") {
+		return fail(errors.New("--efforts/--default-effort/--thinking-mode require reasoning support (drop --reasoning off)"))
+	}
+
 	modelSupplied := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "model" {
@@ -386,13 +434,24 @@ func cmdAddProvider(args []string) error {
 				return fail(fmt.Errorf("--alias %q must not contain '/' (it would be read as provider/model)", alias))
 			}
 		}
+		reasoning := presetModel.Reasoning || api == "anthropic-messages" || api == "openai-responses"
+		switch reasoningMode {
+		case "on":
+			reasoning = true
+		case "off":
+			reasoning = false
+		}
+		if len(efforts) > 0 || defaultEffort != "" || thinkingMode != "" {
+			reasoning = true
+		}
 		mc := config.ModelConfig{
 			ID:            mid,
 			Alias:         alias,
 			Name:          mid,
 			Enabled:       true,
+			Hidden:        *hiddenFlag,
 			Inputs:        []string{"text"},
-			Reasoning:     presetModel.Reasoning || api == "anthropic-messages" || api == "openai-responses",
+			Reasoning:     reasoning,
 			ContextWindow: ctxWin,
 			MaxTokens:     maxOut,
 			DefaultMaxOut: min(16384, maxOut),
@@ -408,6 +467,15 @@ func cmdAddProvider(args []string) error {
 				Efforts:      []string{"low", "medium", "high"},
 				DefaultLevel: "high",
 			}
+		}
+		if thinkingMode != "" {
+			mc.Thinking.Mode = thinkingMode
+		}
+		if len(efforts) > 0 {
+			mc.Thinking.Efforts = append([]string(nil), efforts...)
+		}
+		if defaultEffort != "" {
+			mc.Thinking.DefaultLevel = defaultEffort
 		}
 		models = append(models, mc)
 	}
@@ -891,7 +959,11 @@ func cmdChatGPT(args []string) error {
 	if err != nil {
 		return err
 	}
-	mgr := auth.NewSIWCManager(auth.DefaultChatGPTAccountsPath(filepath.Dir(store.Path())), nil)
+	httpClient := &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: config.NewOutboundTransport(func() string { return store.Get().Server.ProxyURL }, 30*time.Second),
+	}
+	mgr := auth.NewSIWCManager(auth.DefaultChatGPTAccountsPath(filepath.Dir(store.Path())), httpClient)
 
 	switch sub {
 	case "login":

@@ -19,6 +19,7 @@ try {
     Remove-Item -Recurse -Force -LiteralPath $EmbeddedPluginDir -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $EmbeddedPluginDir | Out-Null
     Copy-Item -Recurse -Force (Join-Path $RepoDir "plugin\*") $EmbeddedPluginDir
+    Remove-Item -Recurse -Force -LiteralPath (Join-Path $EmbeddedPluginDir "sidecars\byom_studio\src") -ErrorAction SilentlyContinue
 
     & go build -trimpath -ldflags="-s -w" -o $Tmp .\cmd\agy-byom
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

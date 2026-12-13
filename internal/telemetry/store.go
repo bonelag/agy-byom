@@ -37,6 +37,7 @@ type RequestEvent struct {
 	CacheUnknown      bool      `json:"cacheUnknown,omitempty"` // upstream caches but reports no counts
 	EstimatedCostUSD  float64   `json:"estimatedCostUsd"`
 	ContextWindow     int       `json:"contextWindow,omitempty"`
+	ErrorClass        string    `json:"errorClass,omitempty"`
 	Error             string    `json:"error,omitempty"`
 }
 
@@ -248,6 +249,9 @@ func sanitizeEstimatedCosts(st *persistedState) {
 }
 
 func (s *Store) Record(ev RequestEvent) {
+	if s == nil {
+		return
+	}
 	ev.EstimatedCostUSD = SanitizeEstimatedCost(ev.EstimatedCostUSD)
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()
@@ -342,6 +346,71 @@ func (s *Store) Record(ev RequestEvent) {
 	s.dirtySeq++
 	s.scheduleSaveLocked()
 	s.mu.Unlock()
+}
+
+// FallbackAttempt is one link in a failed routing chain: which target was
+// tried, how it failed, and how long it took before the gateway moved on.
+type FallbackAttempt struct {
+	ModelRef   string `json:"modelRef"`
+	Class      string `json:"class"`
+	StatusCode int    `json:"statusCode"`
+	LatencyMs  int64  `json:"latencyMs,omitempty"`
+}
+
+// ErrorRecord is the durable, append-only half of the telemetry split. The
+// in-memory Summary keeps only the last 200 requests (and a fallback storm can
+// evict all of them in one shot), so every distinct failed request is also
+// appended to errors.jsonl. Root* fields carry the FIRST failure of the chain:
+// the last one is usually a downstream casualty of a cancellation and answers
+// the wrong question.
+type ErrorRecord struct {
+	ID             string            `json:"id"`
+	Timestamp      time.Time         `json:"timestamp"`
+	RequestedModel string            `json:"requestedModel"`
+	Role           string            `json:"role,omitempty"`
+	RootModelRef   string            `json:"rootModelRef,omitempty"`
+	RootClass      string            `json:"rootClass,omitempty"`
+	RootStatus     int               `json:"rootStatus,omitempty"`
+	RootSummary    string            `json:"rootSummary,omitempty"`
+	Attempts       int               `json:"attempts"`
+	SkippedBreaker int               `json:"skippedBreaker,omitempty"`
+	SkippedContext int               `json:"skippedContext,omitempty"`
+	LatencyMs      int64             `json:"latencyMs"`
+	Chain          []FallbackAttempt `json:"chain,omitempty"`
+}
+
+const errorsLogName = "errors.jsonl"
+const errorsLogMaxBytes = 5 * 1024 * 1024
+
+// RecordError appends one JSON line to errors.jsonl next to metrics.json. It is
+// deliberately fire-and-forget: telemetry must never fail a user request.
+func (s *Store) RecordError(rec ErrorRecord) {
+	if s == nil || s.filePath == "" {
+		return
+	}
+	if rec.Timestamp.IsZero() {
+		rec.Timestamp = time.Now().UTC()
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	line = append(line, '\n')
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	path := filepath.Join(filepath.Dir(s.filePath), errorsLogName)
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	if info, statErr := os.Stat(path); statErr == nil && info.Size() >= errorsLogMaxBytes {
+		_ = os.Rename(path, path+".1")
+	}
+	f, openErr := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if openErr != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(line)
 }
 
 // Flush immediately persists pending telemetry changes to disk (used on shutdown and tests).

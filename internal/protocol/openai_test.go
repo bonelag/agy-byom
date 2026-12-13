@@ -776,3 +776,127 @@ func TestOpenAIReasoningCacheSizeLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestGoogleChatToolSignatures(t *testing.T) {
+	const sig = "c2lnbmF0dXJl"
+	const unsigned = `{"index":0,"id":"a","function":{"name":"read","arguments":"{}"}}`
+	const signed = `{"index":1,"id":"b","function":{"name":"read","arguments":"{}"},"extra_content":{"google":{"thought_signature":"c2lnbmF0dXJl"}}}`
+
+	const target = "provider-a/deployment"
+	const endpoint = "https://provider.example/v1/chat/completions"
+	ctx := &ToolResponseContext{ChatEndpoint: endpoint}
+	check := func(t *testing.T, parts []GeminiPart, cache *ReplayCache) {
+		t.Helper()
+		if len(parts) != 2 || parts[0].ThoughtSignature != PlaceholderThoughtSignature || parts[1].ThoughtSignature != sig {
+			t.Fatalf("unexpected tool call parts: %+v", parts)
+		}
+		req := &GeminiRequest{Contents: []GeminiContent{
+			{Role: "model", Parts: parts},
+			{Role: "user", Parts: []GeminiPart{
+				{FunctionResponse: &GeminiFunctionResponse{ID: "a", Name: "read"}},
+				{FunctionResponse: &GeminiFunctionResponse{ID: "b", Name: "read"}},
+			}},
+		}}
+		for _, ref := range []string{target, "provider-b/deployment", "provider-a/other", ""} {
+			out, err := GeminiToOpenAI(req, TranslateOptions{Model: config.ModelConfig{ID: "deployment"}, TargetRef: ref, ChatEndpoint: endpoint, ReplayCache: cache})
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := out.Messages[0].ToolCalls
+			if len(calls) != 2 || calls[0].ID != "a" || calls[0].ExtraContent != nil || calls[1].ID != "b" {
+				t.Fatalf("unexpected replayed calls: %+v", calls)
+			}
+			got := calls[1].ExtraContent.signature()
+			if (ref == target && got != sig) || (ref != target && got != "") {
+				t.Errorf("target %q: unexpected signature %q", ref, got)
+			}
+		}
+	}
+	t.Run("unary", func(t *testing.T) {
+		var resp OpenAIResponse
+		body := `{"choices":[{"message":{"tool_calls":[` + unsigned + "," + signed + `]}}]}`
+		if err := json.Unmarshal([]byte(body), &resp); err != nil {
+			t.Fatal(err)
+		}
+		cache := NewReplayCache(16, 4096, 0)
+		got, _ := OpenAIUnaryToGemini(&resp, target, cache, ctx)
+		check(t, got.Candidates[0].Content.Parts, cache)
+	})
+	t.Run("stream", func(t *testing.T) {
+		sse := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[` + unsigned + `,{"index":1,"id":"b","function":{"name":"read","arguments":"{"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"extra_content":{"google":{"thought_signature":"c2lnbmF0dXJl"}}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"}"}}]}}]}`,
+			"data: [DONE]",
+		}, "\n\n")
+		cache := NewReplayCache(16, 4096, 0)
+		var parts []GeminiPart
+		_, err := StreamOpenAIToGemini(strings.NewReader(sse), target, func(r *GeminiResponse) error {
+			parts = append(parts, r.Candidates[0].Content.Parts...)
+			return nil
+		}, cache, ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, parts, cache)
+	})
+}
+
+func TestGeminiToOpenAIReplaysGoogleToolSignature(t *testing.T) {
+	const sig = "c2lnbmF0dXJl"
+	for _, tc := range []struct {
+		name      string
+		model     config.ModelConfig
+		signature string
+		wantExtra bool
+	}{
+		{"model ID", config.ModelConfig{ID: "google/gemini-3"}, sig, true},
+		{"opaque ID with alias", config.ModelConfig{ID: "deployment", Alias: "my-gemini"}, sig, true},
+		{"opaque ID with display name", config.ModelConfig{ID: "deployment", Name: "Gemini Pro"}, sig, true},
+		{"compact model ID", config.ModelConfig{ID: "google/gemini3pro"}, sig, true},
+		{"compact alias", config.ModelConfig{ID: "deployment", Alias: "ark_gemini4"}, sig, true},
+		{"versioned display name", config.ModelConfig{ID: "deployment", Name: "Gemini2.5"}, sig, true},
+		{"unrelated versioned name", config.ModelConfig{ID: "nongemini4"}, sig, false},
+		{"inside alphanumeric ID", config.ModelConfig{ID: "gpt2gemini"}, sig, false},
+		{"unrelated model", config.ModelConfig{ID: "nongemini"}, sig, false},
+		{"unsigned", config.ModelConfig{ID: "gemini"}, "", false},
+		{"placeholder", config.ModelConfig{ID: "gemini"}, PlaceholderThoughtSignature, false},
+		{"legacy", config.ModelConfig{ID: "gemini"}, EncodeThoughtSignature("other-provider"), false},
+		{"malformed", config.ModelConfig{ID: "gemini"}, "!", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &GeminiRequest{Contents: []GeminiContent{
+				{Role: "model", Parts: []GeminiPart{{ThoughtSignature: tc.signature, FunctionCall: &GeminiFunctionCall{ID: "b", Name: "read"}}}},
+				{Role: "user", Parts: []GeminiPart{{FunctionResponse: &GeminiFunctionResponse{ID: "b", Name: "read"}}}},
+			}}
+			out, err := GeminiToOpenAI(req, TranslateOptions{Model: tc.model})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire, err := json.Marshal(out.Messages[0].ToolCalls[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantExtra {
+				if !strings.Contains(string(wire), `"extra_content":{"google":{"thought_signature":"`+sig+`"}}`) {
+					t.Fatalf("missing Google signature in %s", wire)
+				}
+			} else if strings.Contains(string(wire), `"extra_content"`) {
+				t.Fatalf("unexpected extra_content in %s", wire)
+			}
+		})
+	}
+}
+
+func TestChatToolCallIgnoresOtherExtraContentFormats(t *testing.T) {
+	for _, extra := range []string{`"opaque"`, `{"google":"other"}`, `{"google":{"thought_signature":17}}`} {
+		wire := `{"id":"a","function":{"name":"read"},"extra_content":` + extra + `}`
+		var call OpenAIToolCall
+		if err := json.Unmarshal([]byte(wire), &call); err != nil {
+			t.Fatalf("extra_content=%s: %v", extra, err)
+		}
+		if call.Function.Name != "read" || call.ExtraContent.signature() != "" {
+			t.Fatalf("extra_content=%s changed the unsigned tool call: %+v", extra, call)
+		}
+	}
+}

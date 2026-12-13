@@ -276,6 +276,9 @@ func (s *Server) executeKiroTarget(
 
 	a, err := kiroAuthFor(ctx, apiKey, false)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return upstreamContextStatus(ctxErr), 0, protocol.UsageSnapshot{}, ctxErr
+		}
 		return http.StatusUnauthorized, 0, protocol.UsageSnapshot{}, fmt.Errorf("Kiro: %w", err)
 	}
 	prep, err := prepareKiroRequest(target, gReq, isStream, approxInputTokens)
@@ -304,6 +307,9 @@ func (s *Server) executeKiroTarget(
 		}
 	}
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return upstreamContextStatus(ctxErr), 0, protocol.UsageSnapshot{}, ctxErr
+		}
 		return http.StatusBadGateway, 0, protocol.UsageSnapshot{}, fmt.Errorf("Kiro: %w", err)
 	}
 	if res.StatusCode/100 != 2 {
@@ -318,7 +324,10 @@ func (s *Server) executeKiroTarget(
 	if !isStream {
 		ttft := time.Since(reqStart).Milliseconds()
 		aResp, err := protocol.KiroStreamToAnthropic(ctx, res.Body, target.Model.ID, thinking, names, target.Model.ContextWindow)
-		if err != nil {
+		if err != nil || ctx.Err() != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return upstreamContextStatus(ctxErr), ttft, protocol.UsageSnapshot{}, ctxErr
+			}
 			return http.StatusBadGateway, ttft, protocol.UsageSnapshot{}, fmt.Errorf("Kiro: %w", err)
 		}
 		gResp, usage := protocol.AnthropicUnaryToGemini(aResp, target.Ref, protocol.NewToolResponseContext(gReq))

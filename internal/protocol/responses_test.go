@@ -445,3 +445,114 @@ func TestResponsesOfficialOpenAIDirectVsCustomProxyEfforts(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractResponsesCompletedPartsSynthesizesEmptyCallIDAndCachesReplay(t *testing.T) {
+	cache := NewReplayCache(16, 1<<20, time.Hour)
+	resp := &ResponsesObject{
+		ID:     "resp_empty_call_id",
+		Status: "completed",
+		Output: []json.RawMessage{
+			json.RawMessage(`{"type":"reasoning","id":"rs_1","encrypted_content":"enc_empty_call"}`),
+			json.RawMessage(`{"type":"function_call","call_id":"","name":"lookup","arguments":"{\"q\":\"a\"}"}`),
+			json.RawMessage(`{"type":"function_call","call_id":"   ","name":"lookup","arguments":"{\"q\":\"b\"}"}`),
+		},
+	}
+
+	parts, _, err := extractResponsesCompletedParts(resp, true, false, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) != 2 || parts[0].FunctionCall == nil || parts[1].FunctionCall == nil {
+		t.Fatalf("expected 2 function call parts, got %#v", parts)
+	}
+	cid0 := parts[0].FunctionCall.ID
+	cid1 := parts[1].FunctionCall.ID
+	if strings.TrimSpace(cid0) == "" || cid0 != deterministicToolID(0, 0, 0, "lookup") {
+		t.Fatalf("first synthesized call_id mismatch: got %q, want %q", cid0, deterministicToolID(0, 0, 0, "lookup"))
+	}
+	if strings.TrimSpace(cid1) == "" || cid1 == cid0 {
+		t.Fatalf("second synthesized call_id must be non-empty and distinct: %q vs %q", cid1, cid0)
+	}
+
+	sig, ok := cache.lookupResponses(cid0, "lookup", parts[0].FunctionCall.Args)
+	if !ok {
+		t.Fatalf("replay cache miss for synthesized call_id %q", cid0)
+	}
+	var callMap map[string]any
+	if err := json.Unmarshal(sig.Call, &callMap); err != nil {
+		t.Fatalf("unmarshal cached call: %v", err)
+	}
+	if callMap["call_id"] != cid0 {
+		t.Fatalf("cached call_id mismatch: got %v, want %q", callMap["call_id"], cid0)
+	}
+}
+
+func TestSanitizeResponsesInputDemotesDuplicateToolOutput(t *testing.T) {
+	items := []any{
+		ResponsesFunctionCallItem{Type: "function_call", CallID: "call_1", Name: "lookup", Arguments: "{}"},
+		ResponsesFunctionOutputItem{Type: "function_call_output", CallID: "call_1", Output: "first"},
+		ResponsesFunctionOutputItem{Type: "function_call_output", CallID: "call_1", Output: "duplicate"},
+		map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "third"},
+	}
+
+	out := sanitizeResponsesInput(items)
+	if len(out) != 4 {
+		t.Fatalf("expected 4 items (1 call + 1 kept output + 2 demoted user messages), got %d: %#v", len(out), out)
+	}
+	if _, ok := out[0].(ResponsesFunctionCallItem); !ok {
+		t.Fatalf("expected first item to remain function_call, got %#v", out[0])
+	}
+	if firstOut, ok := out[1].(ResponsesFunctionOutputItem); !ok || firstOut.Output != "first" {
+		t.Fatalf("expected first output kept, got %#v", out[1])
+	}
+	for idx, want := range map[int]string{2: "duplicate", 3: "third"} {
+		msg, ok := out[idx].(ResponsesInputMessage)
+		if !ok || msg.Role != "user" {
+			t.Fatalf("duplicate output %d must be demoted to user message, got %#v", idx, out[idx])
+		}
+		txt, _ := msg.Content.(string)
+		if !strings.HasPrefix(txt, "[Earlier tool result]\n") || !strings.Contains(txt, want) {
+			t.Fatalf("demoted message %d content mismatch: %q", idx, txt)
+		}
+	}
+}
+
+func TestGeminiToResponsesCodexDemotesDuplicateToolOutputAsTypedMessage(t *testing.T) {
+	req := &GeminiRequest{
+		Contents: []GeminiContent{
+			{Role: "user", Parts: []GeminiPart{{Text: "go"}}},
+			{Role: "model", Parts: []GeminiPart{{FunctionCall: &GeminiFunctionCall{ID: "call_dup", Name: "lookup", Args: map[string]any{}}}}},
+			{Role: "user", Parts: []GeminiPart{
+				{FunctionResponse: &GeminiFunctionResponse{ID: "call_dup", Name: "lookup", Response: map[string]any{"output": "first"}}},
+				{FunctionResponse: &GeminiFunctionResponse{ID: "call_dup", Name: "lookup", Response: map[string]any{"output": "duplicate"}}},
+			}},
+		},
+	}
+
+	out, err := GeminiToResponses(req, codexTestOptions())
+	if err != nil {
+		t.Fatalf("GeminiToResponses: %v", err)
+	}
+	var outputItems int
+	var demotedFound bool
+	for _, it := range out.Input {
+		if fo, ok := it.(ResponsesFunctionOutputItem); ok && fo.CallID == "call_dup" {
+			outputItems++
+		}
+		if msg, ok := it.(ResponsesInputMessage); ok && msg.Role == "user" && msg.Type == "message" {
+			if parts, ok := msg.Content.([]ResponsesInputPart); ok {
+				for _, p := range parts {
+					if p.Type == "input_text" && strings.Contains(p.Text, "[Earlier tool result]") && strings.Contains(p.Text, "duplicate") {
+						demotedFound = true
+					}
+				}
+			}
+		}
+	}
+	if outputItems != 1 {
+		t.Fatalf("expected exactly 1 function_call_output for call_dup, got %d", outputItems)
+	}
+	if !demotedFound {
+		t.Fatalf("expected Codex-typed demoted [Earlier tool result] user message, got %#v", out.Input)
+	}
+}

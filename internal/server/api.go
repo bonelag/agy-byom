@@ -91,6 +91,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		ProviderID    string   `json:"providerId"`
 		ProviderName  string   `json:"providerName"`
 		Enabled       bool     `json:"enabled"`
+		Hidden        bool     `json:"hidden,omitempty"`
 		Inputs        []string `json:"inputs"`
 		Reasoning     bool     `json:"reasoning"`
 		SupportsTools bool     `json:"supportsTools"`
@@ -109,6 +110,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 				ProviderID:    p.ID,
 				ProviderName:  p.Name,
 				Enabled:       p.Enabled && m.Enabled,
+				Hidden:        m.Hidden,
 				Inputs:        m.Inputs,
 				Reasoning:     m.Reasoning,
 				SupportsTools: m.SupportsTools,
@@ -1143,6 +1145,7 @@ func (s *Server) doProviderProbe(
 		auth.ApplyCodexHeaders(httpReq, ti.ChatGPTAccountID, derivePromptCacheKey(prov.ID, fmt.Sprint(payload["model"]), ""))
 	}
 	applyProviderAuth(httpReq, prov)
+	applyOpenCodeGoHeaders(httpReq, openCodeGoSession(httpReq.URL, prov.ID, ""))
 
 	start := time.Now()
 	testClient := s.noRedirectClient()

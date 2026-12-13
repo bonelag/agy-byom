@@ -58,6 +58,8 @@ func main() {
 		err = cmdAddProvider(args)
 	case "presets":
 		err = cmdPresets(args)
+	case "settings":
+		err = cmdSettings(args)
 	case "export-config":
 		err = cmdExportConfig(args)
 	case "import-config":
@@ -117,6 +119,7 @@ Usage:
   agy-byom serve [--port 24180] [--config path]      Start loopback gateway (UI: BYOM Studio plugin)
   agy-byom add-provider [flags] [--account-id id]    Add or update a provider & model (great for scripts/agents)
   agy-byom presets [--json]                          List provider preset keys
+  agy-byom settings [--proxy-url url|--clear-proxy] [--fallback-on-statuses list] [--hide|--unhide provider/model] [--sync] [--json]  Show or change proxy, fallback statuses & hidden models
   agy-byom export-config [--format json|base64] [--out path]  Export redacted configuration
   agy-byom import-config (--file path|--data value) [--mode merge|replace]  Import configuration
   agy-byom detect-local [--add] [--sync] [--json]    Detect local Ollama / LM Studio / vLLM / llama.cpp runtimes

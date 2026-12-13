@@ -24,6 +24,8 @@ type ToolResponseContext struct {
 	ArtifactDir string
 	// SessionScope is a hashed session ID or artifact directory, never the raw value.
 	SessionScope string
+	// ChatEndpoint is the resolved upstream URL. Empty disables signature discovery (e.g. Studio probes).
+	ChatEndpoint string
 }
 
 const artifactDirMarker = "Artifact Directory Path:"

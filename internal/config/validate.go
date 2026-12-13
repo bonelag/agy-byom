@@ -39,6 +39,10 @@ func validateConfig(cfg *Config, strictSubagentEfforts bool) error {
 	if cfg.Server.Port < 1024 || cfg.Server.Port > 65535 {
 		return fmt.Errorf("server.port must be between 1024 and 65535 (got %d)", cfg.Server.Port)
 	}
+	cfg.Server.ProxyURL = strings.TrimSpace(cfg.Server.ProxyURL)
+	if err := ValidateProxyURL(cfg.Server.ProxyURL); err != nil {
+		return err
+	}
 
 	seenProviders := make(map[string]bool)
 	seenAliases := make(map[string]bool)
@@ -169,6 +173,12 @@ func validateConfig(cfg *Config, strictSubagentEfforts bool) error {
 	if !isCompactionEffortSupported(cfg.Routing.CompactionEffort) {
 		return fmt.Errorf("routing.compactionEffort has unsupported value %q", cfg.Routing.CompactionEffort)
 	}
+
+	normalizedStatuses, err := normalizeFallbackOnStatuses(cfg.Routing.FallbackOnStatuses)
+	if err != nil {
+		return err
+	}
+	cfg.Routing.FallbackOnStatuses = normalizedStatuses
 
 	knownSubagentModes := map[string]bool{
 		"research": true, "browser": true, "self": true, "swarm": true,
@@ -450,4 +460,48 @@ func isMetadataHost(hostname string) bool {
 		return true
 	}
 	return false
+}
+
+// allowedFallbackStatusTokens are the non-numeric tokens accepted by
+// routing.fallbackOnStatuses.
+var allowedFallbackStatusTokens = map[string]bool{
+	"any": true,
+	"4xx": true, "5xx": true,
+}
+
+// normalizeFallbackOnStatuses lowercases, trims, dedupes and validates the
+// routing.fallbackOnStatuses tokens, preserving the author's order so the
+// stored config stays readable and diff-stable.
+func normalizeFallbackOnStatuses(in []string) ([]string, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, raw := range in {
+		token := strings.ToLower(strings.TrimSpace(raw))
+		if token == "" {
+			continue
+		}
+		if allowedFallbackStatusTokens[token] {
+			if !seen[token] {
+				seen[token] = true
+				out = append(out, token)
+			}
+			continue
+		}
+		code, err := strconv.Atoi(token)
+		if err != nil || code < 400 || code > 599 {
+			return nil, fmt.Errorf("routing.fallbackOnStatuses has invalid entry %q (want 400-599, 4xx, 5xx or any)", raw)
+		}
+		canonical := strconv.Itoa(code)
+		if !seen[canonical] {
+			seen[canonical] = true
+			out = append(out, canonical)
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }

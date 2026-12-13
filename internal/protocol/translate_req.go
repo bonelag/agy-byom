@@ -22,7 +22,14 @@ type TranslateOptions struct {
 	PromptCacheKey    string       // Optional cache key for OpenAI Responses / OpenAI endpoints
 	ReplayCache       *ReplayCache // Optional replay/signature cache; nil uses DefaultReplayCache
 	OfficialAnthropic bool         // True when targeting api.anthropic.com directly
-	TargetRef         string       // Provider/model identity for session-scoped reasoning replay
+	// GoogleOpenAICompat is true when the target is Google's OpenAI-compatible
+	// surface (generativelanguage.googleapis.com/v1beta/openai). That endpoint
+	// validates the Gemini thought signature carried on every tool call, so the
+	// translator must round-trip `extra_content.google.thought_signature`
+	// instead of dropping it.
+	GoogleOpenAICompat bool
+	TargetRef          string // Provider/model identity for session-scoped reasoning replay
+	ChatEndpoint       string // Resolved Chat Completions URL for signature discovery
 	// ApproxInputTokens is the handler's estimate of the prompt size, used to
 	// keep maxOutputTokens within the model's context window.
 	ApproxInputTokens int

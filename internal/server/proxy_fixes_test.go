@@ -1048,3 +1048,48 @@ func TestProxyOpenAIPreserveReasoningOptIn(t *testing.T) {
 		}
 	}
 }
+
+func TestChatToolSignaturesAfterChangingUpstream(t *testing.T) {
+	const signedCall = `{"choices":[{"message":{"tool_calls":[{"id":"call","function":{"name":"read","arguments":"{}"},"extra_content":{"google":{"thought_signature":"c2ln"}}}]}}]}`
+	const replay = `{"contents":[{"role":"model","parts":[{"thoughtSignature":"c2ln","functionCall":{"id":"call","name":"read"}}]},{"role":"user","parts":[{"functionResponse":{"id":"call","name":"read","response":{"value":1}}}]}]}`
+	original := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		if strings.Contains(string(body), `"role":"tool"`) && !strings.Contains(string(body), `"thought_signature":"c2ln"`) {
+			t.Error("original upstream lost the signature on replay")
+		}
+		io.WriteString(w, signedCall)
+	}))
+	defer original.Close()
+	replacement := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		} else if strings.Contains(string(body), "extra_content") {
+			t.Error("replacement upstream received the previous upstream's Google extension")
+		}
+		io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer replacement.Close()
+
+	model := config.ModelConfig{ID: "opaque-reload", Alias: "opaque-reload", Enabled: true, SupportsTools: true}
+	srv := geminiProxyTestServer(t, "openai-compatible", original.URL, model)
+	post := func(body string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/opaque-reload:generateContent", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+	post(`{"contents":[{"role":"user","parts":[{"text":"read"}]}]}`)
+	post(replay)
+	cfg := srv.store.Get()
+	cfg.Providers[0].BaseURL = replacement.URL
+	if err := srv.store.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	post(replay)
+}

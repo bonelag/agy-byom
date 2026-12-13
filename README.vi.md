@@ -2,6 +2,10 @@
   <a href="README.md">English</a> · <strong>Tiếng Việt</strong> · <a href="LLM_GUIDE.md">Dành cho LLM / AI Agent</a>
 </p>
 
+<p align="center">
+  <img src="docs/images/logo.png" alt="Logo agy-byom" width="128" height="128" />
+</p>
+
 # agy-byom
 
 [![CI](https://github.com/minhdevtry/agy-byom/actions/workflows/ci.yml/badge.svg)](https://github.com/minhdevtry/agy-byom/actions/workflows/ci.yml)
@@ -119,7 +123,7 @@ Trình cài đặt tải [binary release mới nhất](https://github.com/minhde
 ### Dùng BYOM Studio
 
 1. Mở **BYOM Studio** → **Connect** và chọn một nguồn:
-   - **Add API provider:** chọn preset (OpenAI, OpenAI Responses, Anthropic, OpenRouter, DeepSeek, Groq, Together, Fireworks, Google AI Studio, Qwen, Z.ai/GLM, Kimi, Kiro, Ollama, LM Studio), nhập Base URL + API key, rồi bấm **Fetch models** và **Test** / **Test tools**.
+   - **Add API provider:** chọn preset (OpenAI, OpenAI Responses, Anthropic, OpenRouter, AI/ML API, DeepSeek, Groq, Together, Fireworks, Google AI Studio, Qwen, Z.ai/GLM, Kimi, Kiro, Ollama, LM Studio), nhập Base URL + API key, rồi bấm **Fetch models** và **Test** / **Test tools**.
    - **Kiro subscription:** bấm **+ Sign in to Kiro** (Google, GitHub, AWS Builder ID hoặc IAM Identity Center), dùng lại phiên đăng nhập `kiro-cli` / Kiro IDE sẵn có, hoặc dán API key `ksk_…`, rồi bấm **Fetch models**. Thẻ hiển thị gói của tài khoản và mức dùng credit trực tiếp (`163.47 / 1,000 credits · 16.3% used`) cùng thời điểm reset tiếp theo và nút **Refresh credits**; quota này cũng hiện trong `Usage`.
    - **Detect local:** quét localhost tìm các server Ollama, LM Studio, vLLM hoặc llama.cpp đang chạy.
    - **ChatGPT Sign-in:** **+ Add account** (hoặc **Import `~/.codex`**) → **Fetch & add models**; thêm nhiều tài khoản để xoay vòng tự động.
@@ -143,7 +147,15 @@ agy-byom export-config --format json --out config-export.json
 agy-byom import-config --file config-export.json --mode merge --sync
 ```
 
-Chạy `agy-byom presets --json` để xem đầy đủ các preset được hỗ trợ: Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Together, Fireworks, Gemini, Qwen/DashScope, Z.ai, Kimi, Kiro, Ollama, LM Studio, vLLM, llama.cpp, ChatGPT, NVIDIA, Mistral/Codestral, Cerebras, SambaNova, SiliconFlow, Novita, Hugging Face, xAI, MiniMax, OpenCode và Workers AI (dùng `--model` nếu preset chưa có model mặc định, và `--account-id` cho Workers AI).
+Chạy `agy-byom presets --json` để xem đầy đủ các preset được hỗ trợ: Anthropic, OpenAI, OpenRouter, AI/ML API, DeepSeek, Groq, Together, Fireworks, Gemini, Qwen/DashScope, Z.ai, Kimi, Kiro, Ollama, LM Studio, vLLM, llama.cpp, ChatGPT, NVIDIA, Mistral/Codestral, Cerebras, SambaNova, SiliconFlow, Novita, Hugging Face, xAI, MiniMax, OpenCode và Workers AI (dùng `--model` nếu preset chưa có model mặc định, và `--account-id` cho Workers AI).
+
+## Proxy cho kết nối ra ngoài (tùy chọn)
+
+Thiết lập tại **BYOM Studio → Advanced → Outbound proxy**, hoặc thêm `proxyUrl` vào mục `server` trong `config.json` (ví dụ: `"proxyUrl": "http://proxy.example.net:8080"`). Hỗ trợ `http://`, `https://`, `socks5://` và `socks5h://`. Go xử lý hai dạng SOCKS giống nhau: proxy phân giải tên máy chủ đích.
+
+Thiết lập này áp dụng cho HTTP client dùng chung của gateway và các lệnh `agy-byom chatgpt`, không áp dụng cho client riêng như trình cập nhật hoặc cấu hình mạng của Antigravity. URL đã đặt được ưu tiên hơn `HTTP_PROXY` và `HTTPS_PROXY`; để trống để dùng thiết lập proxy môi trường của Go. Địa chỉ loopback luôn kết nối trực tiếp; dùng `NO_PROXY` để loại trừ các đích khác, kể cả tên máy chủ kèm cổng và dải IP.
+
+**Save & Apply** cập nhật proxy mà không cần khởi động lại. Nếu sửa tệp cấu hình thủ công, hãy tải lại cấu hình hoặc khởi động lại gateway. Mật khẩu proxy được che trong Studio và API cấu hình, nhưng vẫn lưu trong tệp cấu hình cục bộ nếu được cung cấp. Bản xuất đã ẩn thông tin nhạy cảm không chứa thiết lập proxy; thao tác nhập giữ nguyên giá trị cục bộ hiện tại.
 
 ## Các lệnh CLI
 
@@ -153,7 +165,8 @@ Mọi lệnh đều có tiền tố `agy-byom`:
 |---|---|
 | `serve` | Chạy gateway loopback (`127.0.0.1:24180`) |
 | `presets [--json]` | Liệt kê các preset provider khả dụng |
-| `add-provider` / `detect-local [--add] [--sync]` | Thêm provider / quét runtime cục bộ không cần tương tác (`--account-id` cho Workers AI) |
+| `settings [--proxy-url url\|--clear-proxy] [--fallback-on-statuses list] [--hide\|--unhide provider/model] [--sync] [--json]` | Xem hoặc đổi proxy đi ra, mã lỗi fallback bổ sung và model ẩn (`add-provider --hidden` ẩn model mới thêm) |
+| `add-provider` / `detect-local [--add] [--sync]` | Thêm provider / quét runtime cục bộ không cần tương tác (`--account-id` cho Workers AI; `--reasoning on --efforts low,medium,high --default-effort high` cho model có reasoning mà không có preset) |
 | `export-config` / `import-config` | Xuất cấu hình đã ẩn bí mật (JSON/base64); nhập theo chế độ merge hoặc replace |
 | `test-tools --provider <id>` | Kiểm tra function calling theo đúng định dạng tool của Antigravity |
 | `chatgpt <login\|status\|models\|use\|logout>` | Quản lý tài khoản ChatGPT OAuth, xoay vòng pool và model |
@@ -218,14 +231,23 @@ Về báo lỗi (GitHub, email, hoặc qua AI agent của bạn), xem [docs/BUG_
 Cảm ơn tất cả những người đã đóng góp code, chẩn đoán kỹ thuật và báo lỗi:
 
 - [MinhBienK2](https://github.com/MinhBienK2) — hỗ trợ Orchestrator/Executor tùy chọn ([PR #1](https://github.com/minhdevtry/agy-byom/pull/1))
-- [Talya1412](https://github.com/Talya1412) — tùy chọn cấu hình `antigravity.extraOrchestrators` ([PR #3](https://github.com/minhdevtry/agy-byom/pull/3)), mở rộng effort `max`/`ultra` & 979 slot catalog ([PR #13](https://github.com/minhdevtry/agy-byom/pull/13)), định tuyến riêng theo từng chế độ subagent kèm giao diện Studio ([PR #14](https://github.com/minhdevtry/agy-byom/pull/14)), bộ preset mở rộng, discovery phân trang, chuyển cấu hình ẩn bí mật, bảng giá/cắt ngữ cảnh, `byom_models` & gia cố Windows ([PR #18](https://github.com/minhdevtry/agy-byom/pull/18)), self-updater có xác thực SHA-256, rollback cài plugin, `Store.Reload`, bảng giá một phần & Studio song ngữ EN/VI ([PR #27](https://github.com/minhdevtry/agy-byom/pull/27)), và hộp thoại xác nhận trong app cho BYOM Studio ([PR #28](https://github.com/minhdevtry/agy-byom/pull/28))
-- [lorianlee98-spec](https://github.com/lorianlee98-spec) — prefix `developer` cache được cho GPT-6.2 Codex ([PR #17](https://github.com/minhdevtry/agy-byom/pull/17))
+- [Talya1412](https://github.com/Talya1412) — tùy chọn cấu hình `antigravity.extraOrchestrators` ([PR #3](https://github.com/minhdevtry/agy-byom/pull/3)), mở rộng effort `max`/`ultra` & 979 slot catalog ([PR #13](https://github.com/minhdevtry/agy-byom/pull/13)), định tuyến riêng theo từng chế độ subagent kèm giao diện Studio ([PR #14](https://github.com/minhdevtry/agy-byom/pull/14)), bộ preset mở rộng, discovery phân trang, chuyển cấu hình ẩn bí mật, bảng giá/cắt ngữ cảnh, `byom_models` & gia cố Windows ([PR #18](https://github.com/minhdevtry/agy-byom/pull/18)), self-updater có xác thực SHA-256, rollback cài plugin, `Store.Reload`, bảng giá một phần & Studio song ngữ EN/VI ([PR #27](https://github.com/minhdevtry/agy-byom/pull/27)), hộp thoại xác nhận trong app cho BYOM Studio ([PR #28](https://github.com/minhdevtry/agy-byom/pull/28)), và header session OpenCode Go cùng sửa CI đa hệ điều hành ([PR #32](https://github.com/minhdevtry/agy-byom/pull/32))
+- [lorianlee98-spec](https://github.com/lorianlee98-spec) — prefix `developer` cache được cho GPT-6.2 Codex ([PR #17](https://github.com/minhdevtry/agy-byom/pull/17)) và context window đúng theo từng model BYOM trong Antigravity ([PR #40](https://github.com/minhdevtry/agy-byom/pull/40))
 - [monkira99](https://github.com/monkira99) — provider Kiro subscription, đăng nhập, credit và `/studio` trên trình duyệt ([PR #6](https://github.com/minhdevtry/agy-byom/pull/6))
 - [HuyVibeCode](https://github.com/HuyVibeCode) — chẩn đoán lỗi kẹt catalog upstream trên CloudCode ([Issue #4](https://github.com/minhdevtry/agy-byom/issues/4))
 - [DoNguyenHoangNhan](https://github.com/DoNguyenHoangNhan) — định tuyến model Gemini gốc, preset Google AI Studio và chẩn đoán model picker ([Issue #5](https://github.com/minhdevtry/agy-byom/issues/5))
 - [Svarkovsky](https://github.com/Svarkovsky) — chẩn đoán TLS gRPC `voice-rap` và ma trận kiểm thử ([Issue #7](https://github.com/minhdevtry/agy-byom/issues/7))
 - [dangtai111325](https://github.com/dangtai111325) — chẩn đoán lỗi HTTP 400 trên Anthropic Messages khi dùng DeepSeek Executor ([Issue #15](https://github.com/minhdevtry/agy-byom/issues/15))
-- [alcantaraw](https://github.com/alcantaraw) — đề xuất tùy chọn giữ `reasoning_content` (Preserve Thinking) cho OpenAI-compatible ([Issue #16](https://github.com/minhdevtry/agy-byom/issues/16))
+- [alcantaraw](https://github.com/alcantaraw) — đề xuất tùy chọn giữ `reasoning_content` (Preserve Thinking) cho OpenAI-compatible ([Issue #16](https://github.com/minhdevtry/agy-byom/issues/16)), và model ẩn, mã lỗi fallback tùy chỉnh cùng chặn fallback dây chuyền ([PR #37](https://github.com/minhdevtry/agy-byom/pull/37))
+- [Bascter-Main](https://github.com/Bascter-Main) — proxy đi ra tùy chỉnh `server.proxyUrl` ([PR #30](https://github.com/minhdevtry/agy-byom/pull/30))
+- [Dev-priyaa](https://github.com/Dev-priyaa) — sửa `get.ps1` cho Windows PowerShell 5.1 và file chạy CRLF ([PR #35](https://github.com/minhdevtry/agy-byom/pull/35))
+- [Lookoff-AIMLAPI](https://github.com/Lookoff-AIMLAPI) — preset provider AI/ML API ([PR #33](https://github.com/minhdevtry/agy-byom/pull/33))
+- [ThucVan](https://github.com/ThucVan) — fallback CloudCode sang host phụ khi gặp `429` ([PR #39](https://github.com/minhdevtry/agy-byom/pull/39))
+- [GoodlPlus](https://github.com/GoodlPlus) — giữ chữ ký tool call của Gemini qua Chat Completions ([PR #41](https://github.com/minhdevtry/agy-byom/pull/41))
+- [G0-0000](https://github.com/G0-0000) — cờ reasoning/effort cho `add-provider` ([PR #43](https://github.com/minhdevtry/agy-byom/pull/43))
+- [JIUSHIQINGSHAN](https://github.com/JIUSHIQINGSHAN) — đề xuất cho transport upstream theo `HTTP_PROXY` và test hồi quy ([PR #38](https://github.com/minhdevtry/agy-byom/pull/38))
+- [khoalx18](https://github.com/khoalx18) — chẩn đoán lỗi `MissingSessionID` của OpenCode Go ([Issue #31](https://github.com/minhdevtry/agy-byom/issues/31))
+- [NVUAcademy](https://github.com/NVUAcademy) — chẩn đoán lỗi trình cài trên Windows PowerShell 5.1 ([Issue #34](https://github.com/minhdevtry/agy-byom/issues/34))
 
 ## Tác giả, liên hệ & giấy phép
 

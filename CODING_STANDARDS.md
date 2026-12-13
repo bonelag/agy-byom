@@ -32,5 +32,5 @@ Files: `cmd/agy-byom/`, `internal/server/api.go`.
 
 Run before committing; both must pass:
 
-- `make check` — `gofmt -l .` empty, `diff -ru plugin internal/plugin/dist` empty, `go vet ./...`, JS and shell syntax checks.
+- `make check` — `gofmt -l .` empty, `node scripts/build_studio.mjs --check` (Studio build and i18n keys), `diff -ru --exclude=src plugin internal/plugin/dist` empty, `go vet ./...`, JS and shell syntax checks, `tests/get_checksum_test.sh`.
 - `go test -race -count=1 ./...`

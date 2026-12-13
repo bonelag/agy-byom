@@ -50,6 +50,8 @@ type Server struct {
 	stageUpdateFn        func(context.Context, version.ApplyOptions) (version.ApplyResult, error)
 	launchFinishUpdateFn func(exe string, args []string) error
 	serviceInstalledFn   func() bool
+	proxyMu              sync.Mutex
+	lastProxyURL         string
 }
 
 func New(store *config.Store, tel *telemetry.Store) *Server {
@@ -64,6 +66,7 @@ func New(store *config.Store, tel *telemetry.Store) *Server {
 		telemetry:         tel,
 		cloudCode:         newCloudCodeClient(),
 		geminiUpstreamURL: "https://generativelanguage.googleapis.com",
+		lastProxyURL:      strings.TrimSpace(cfg.Server.ProxyURL),
 		startedAt:         time.Now().UTC(),
 		mux:               http.NewServeMux(),
 		updateChecker:     version.NewUpdateChecker(version.Version),
@@ -72,14 +75,8 @@ func New(store *config.Store, tel *telemetry.Store) *Server {
 	s.httpClient = &http.Client{
 		// Timeout=0 so long streaming responses are never killed mid-stream;
 		// ResponseHeaderTimeout guards stalled upstreams before first byte.
-		Timeout: 0,
-		Transport: &http.Transport{
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          32,
-			MaxIdleConnsPerHost:   16,
-			IdleConnTimeout:       90 * time.Second,
-			ResponseHeaderTimeout: headerTimeout,
-		},
+		Timeout:   0,
+		Transport: config.NewOutboundTransport(func() string { return store.Get().Server.ProxyURL }, headerTimeout),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 3 {
 				return errors.New("stopped after 3 redirects")
@@ -92,6 +89,9 @@ func New(store *config.Store, tel *telemetry.Store) *Server {
 				return fmt.Errorf("blocked unsafe redirect target %q: %w", req.URL.Host, err)
 			}
 			if len(via) > 0 && via[0].URL != nil {
+				if isOpenCodeGoChat(via[0].URL) && !isOpenCodeGoChat(req.URL) {
+					req.Header.Del(openCodeGoSessionHeader)
+				}
 				// Prevent remote upstreams from pivoting via redirect into loopback/private hosts
 				if !isLoopbackHostname(via[0].URL.Hostname()) && (isLoopbackHostname(req.URL.Hostname()) || isPrivateOrLocalHostname(req.URL.Hostname())) {
 					return fmt.Errorf("blocked cross-boundary redirect to local address %q", req.URL.Hostname())
@@ -117,10 +117,12 @@ func New(store *config.Store, tel *telemetry.Store) *Server {
 		if s.updateChecker != nil {
 			s.updateChecker.Configure(time.Duration(next.Update.CheckIntervalHours)*time.Hour, next.Update.Mode != "off")
 		}
+		s.refreshProxyTransport(next.Server.ProxyURL)
 	})
 
 	accountsPath := auth.DefaultChatGPTAccountsPath(filepath.Dir(store.Path()))
 	s.siwc = auth.NewSIWCManager(accountsPath, s.httpClient)
+	auth.SetKiroTransport(s.httpClient.Transport)
 	auth.SetKiroAccountPath(filepath.Join(filepath.Dir(store.Path()), "kiro", "kiro-auth-token.json"))
 	s.kiroSignIn = auth.NewKiroSignIn()
 
@@ -131,6 +133,20 @@ func New(store *config.Store, tel *telemetry.Store) *Server {
 		s.updateChecker.StartBackground(context.Background())
 	}
 	return s
+}
+
+func (s *Server) refreshProxyTransport(proxyURL string) {
+	trimmed := strings.TrimSpace(proxyURL)
+	s.proxyMu.Lock()
+	changed := trimmed != s.lastProxyURL
+	s.lastProxyURL = trimmed
+	s.proxyMu.Unlock()
+	if !changed {
+		return
+	}
+	if tr, ok := s.httpClient.Transport.(*http.Transport); ok && tr != nil {
+		tr.CloseIdleConnections()
+	}
 }
 
 // updateCheckAutoStartEnabled reports whether the gateway may start the

@@ -6,6 +6,29 @@ All notable changes to **agy-byom** are documented here. Format follows
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-12-12
+
+### Added
+- **Real context windows for BYOM models in Antigravity** ([PR #40](https://github.com/minhdevtry/agy-byom/pull/40) by [lorianlee98-spec](https://github.com/lorianlee98-spec)): each BYOM catalog entry now carries a `CASCADE_USE_EXPERIMENT_CHECKPOINTER` experiment whose `max_token_limit` matches the model's `contextWindow`, cloned from the live native template when one exists. Antigravity no longer caps BYOM conversations at its 256K default; verified live with a 1M-context model past 370K prompt tokens.
+- **Configurable outbound proxy** ([PR #30](https://github.com/minhdevtry/agy-byom/pull/30) by [Bascter-Main](https://github.com/Bascter-Main)): `server.proxyUrl` (`http`, `https`, `socks5`, `socks5h`) for upstream requests, with loopback bypass, `NO_PROXY`, `HTTP_PROXY`/`HTTPS_PROXY` fallback when unset, masked credentials, hot reload and a Studio field. Regression test for the environment fallback co-authored with [JIUSHIQINGSHAN](https://github.com/JIUSHIQINGSHAN) ([PR #38](https://github.com/minhdevtry/agy-byom/pull/38)).
+- **Hidden models and configurable fallback statuses** ([PR #37](https://github.com/minhdevtry/agy-byom/pull/37) by [alcantaraw](https://github.com/alcantaraw), [#36](https://github.com/minhdevtry/agy-byom/issues/36)): `ModelConfig.hidden` keeps a model routable (fallback order, tier map, subagent routes) while omitting it from the Antigravity catalog; `routing.fallbackOnStatuses` extends the default `408`/`429` fallback triggers with `4xx`/`5xx`/exact codes/`any`. BYOM Studio shows a `Hidden` badge and toggle.
+- **AI/ML API provider preset** ([PR #33](https://github.com/minhdevtry/agy-byom/pull/33) by [Lookoff-AIMLAPI](https://github.com/Lookoff-AIMLAPI)): `aimlapi` (`https://api.aimlapi.com/v1`) in the CLI, Studio and docs. OpenAI stays the first option in Studio.
+- **Reasoning flags for `add-provider`** ([PR #43](https://github.com/minhdevtry/agy-byom/pull/43) by [G0-0000](https://github.com/G0-0000)): `--reasoning auto|on|off`, `--efforts`, `--default-effort` and `--thinking-mode` for reasoning models on custom endpoints, with validation that keeps the default effort on the effort ladder.
+- **`agy-byom settings`**: CLI parity for the Studio-only settings: `--proxy-url`/`--clear-proxy`, `--fallback-on-statuses`/`--clear-fallback-on-statuses`, repeatable `--hide`/`--unhide provider/model`, plus `add-provider --hidden`.
+- **Project logo** in the README, the BYOM Studio header and Antigravity's Customizations → Plugins list (`plugin.json` `logo`).
+
+### Fixed
+- **OpenCode Go session headers** ([PR #32](https://github.com/minhdevtry/agy-byom/pull/32) by [Talya1412](https://github.com/Talya1412), [#31](https://github.com/minhdevtry/agy-byom/issues/31)): send separate OpenCode Go session IDs for conversations and Studio probes, keep them stable across chat retries, and do not forward them outside OpenCode Go. The same PR fixed the CI plugin-sync comparison and made updater tests portable across macOS and Windows.
+- **Windows PowerShell 5.1 installer** ([PR #35](https://github.com/minhdevtry/agy-byom/pull/35) by [Dev-priyaa](https://github.com/Dev-priyaa), [#34](https://github.com/minhdevtry/agy-byom/issues/34)): `get.ps1` decodes `SHA256SUMS.txt` returned as `byte[]`, strips a UTF-8 BOM and splits on `\r?\n`; `launch-antigravity.cmd` is written as pure ASCII with CRLF line endings.
+- **CloudCode 429 fallback** ([PR #39](https://github.com/minhdevtry/agy-byom/pull/39) by [ThucVan](https://github.com/ThucVan)): a `429` from the daily CloudCode host now falls back to the production host, like auth, not-found and `5xx` responses.
+- **Gemini tool-call signatures over Chat Completions** ([PR #41](https://github.com/minhdevtry/agy-byom/pull/41) by [GoodlPlus](https://github.com/GoodlPlus)): Gemini behind any OpenAI-compatible gateway gets its own `extra_content.google.thought_signature` back on the next turn (recognized by model name or learned per endpoint), Google's own endpoint keeps the skip-validation sentinel for unsigned calls, and an unknown `extra_content` shape no longer breaks tool-call decoding.
+- **Fallback storms and error hygiene** ([PR #37](https://github.com/minhdevtry/agy-byom/pull/37) by [alcantaraw](https://github.com/alcantaraw) + follow-up hardening): canceled clients and payload-level rejections no longer walk the whole fallback chain; upstream errors are classified and stored as normalized labels in `metrics.json`/`errors.jsonl` instead of raw upstream text; client cancellation consistently reports `499` on OpenAI, Responses, Kiro and pre-canceled requests; `import-config --mode merge` keeps `fallbackOnStatuses`; telemetry recording is nil-safe.
+- **Kiro honors `server.proxyUrl`**: Kiro sign-in, token refresh and usage calls now use the gateway's outbound transport instead of a private client that only saw `HTTP_PROXY`.
+- **Protocol sibling parity**: Anthropic and Responses translators synthesize deterministic IDs for empty upstream tool-call IDs and demote duplicate tool results the same way the OpenAI translator does.
+
+### Contributors
+Thanks to [Bascter-Main](https://github.com/Bascter-Main), [Talya1412](https://github.com/Talya1412), [Dev-priyaa](https://github.com/Dev-priyaa), [JIUSHIQINGSHAN](https://github.com/JIUSHIQINGSHAN), [Lookoff-AIMLAPI](https://github.com/Lookoff-AIMLAPI), [alcantaraw](https://github.com/alcantaraw), [ThucVan](https://github.com/ThucVan), [lorianlee98-spec](https://github.com/lorianlee98-spec), [GoodlPlus](https://github.com/GoodlPlus) and [G0-0000](https://github.com/G0-0000).
+
 ## [1.5.2] - 2026-12-09
 
 ### Added

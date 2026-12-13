@@ -1139,3 +1139,90 @@ func TestStreamAnthropicToGeminiBlockStartSignatureAndStopCleanup(t *testing.T) 
 		}
 	}
 }
+
+func TestAnthropicUnaryToGeminiSynthesizesEmptyToolID(t *testing.T) {
+	resp := &AnthropicResponse{
+		ID:         "msg_empty_id",
+		StopReason: "tool_use",
+		Content: []AnthropicContentBlock{
+			{Type: "tool_use", ID: "", Name: "lookup", Input: map[string]any{"q": "a"}},
+			{Type: "tool_use", ID: "   ", Name: "lookup", Input: map[string]any{"q": "b"}},
+			{Type: "tool_use", ID: "toolu_explicit", Name: "lookup", Input: map[string]any{"q": "c"}},
+		},
+	}
+	got, _ := AnthropicUnaryToGemini(resp, "anthropic/claude-test")
+	var calls []*GeminiFunctionCall
+	for _, p := range got.Candidates[0].Content.Parts {
+		if p.FunctionCall != nil {
+			calls = append(calls, p.FunctionCall)
+		}
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 function calls, got %d", len(calls))
+	}
+	if strings.TrimSpace(calls[0].ID) == "" || calls[0].ID != deterministicToolID(0, 0, 0, "lookup") {
+		t.Fatalf("first synthesized id mismatch: got %q, want %q", calls[0].ID, deterministicToolID(0, 0, 0, "lookup"))
+	}
+	if strings.TrimSpace(calls[1].ID) == "" || calls[1].ID == calls[0].ID {
+		t.Fatalf("second synthesized id must be non-empty and distinct from first: %q vs %q", calls[1].ID, calls[0].ID)
+	}
+	if calls[2].ID != "toolu_explicit" {
+		t.Fatalf("explicit id must be preserved, got %q", calls[2].ID)
+	}
+}
+
+func TestStreamAnthropicToGeminiSynthesizesEmptyToolID(t *testing.T) {
+	sse := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_stream_empty_id","usage":{"input_tokens":5}}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"","name":"lookup","input":{}}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":\"a\"}"}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":0}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"  ","name":"lookup","input":{}}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"q\":\"b\"}"}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":1}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+
+	var calls []*GeminiFunctionCall
+	_, err := StreamAnthropicToGemini(strings.NewReader(sse), "anthropic/claude-test", func(c *GeminiResponse) error {
+		for _, cand := range c.Candidates {
+			if cand.Content == nil {
+				continue
+			}
+			for _, p := range cand.Content.Parts {
+				if p.FunctionCall != nil {
+					calls = append(calls, p.FunctionCall)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 function calls, got %d", len(calls))
+	}
+	if strings.TrimSpace(calls[0].ID) == "" || calls[0].ID != deterministicToolID(0, 0, 0, "lookup") {
+		t.Fatalf("first streamed id mismatch: got %q, want %q", calls[0].ID, deterministicToolID(0, 0, 0, "lookup"))
+	}
+	if strings.TrimSpace(calls[1].ID) == "" || calls[1].ID == calls[0].ID {
+		t.Fatalf("second streamed id must be non-empty and distinct: %q vs %q", calls[1].ID, calls[0].ID)
+	}
+}

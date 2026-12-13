@@ -117,7 +117,9 @@ func BuildCustomModelsList(cfg config.Config) []CustomModelEntry {
 			continue
 		}
 		for _, m := range p.Models {
-			if !m.Enabled {
+			// Hidden models never reach settings.json; they exist only as
+			// routing targets behind a visible pool member.
+			if !m.Enabled || m.Hidden {
 				continue
 			}
 			label := m.Name

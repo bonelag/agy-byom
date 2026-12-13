@@ -625,7 +625,7 @@ func kiroSignInPost(ctx context.Context, u string, body any, dst any) error {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", kiroIDEUA)
-	res, err := kiroHTTP.Do(req)
+	res, err := kiroClient().Do(req)
 	if err != nil {
 		return err
 	}

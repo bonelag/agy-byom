@@ -26,11 +26,21 @@ type Config struct {
 type ServerConfig struct {
 	Host             string `json:"host"`
 	Port             int    `json:"port"`
+	ProxyURL         string `json:"proxyUrl,omitempty"`         // Optional outbound proxy URL (http, https, socks5, socks5h)
 	AllowInsecureLAN bool   `json:"allowInsecureLan,omitempty"` // Explicit opt-in for http:// LAN upstreams
 	ReadTimeoutSec   int    `json:"readTimeoutSec"`
 	WriteTimeoutSec  int    `json:"writeTimeoutSec"`
 	UpstreamTimeout  int    `json:"upstreamTimeoutSec"`
 	LogPrompts       bool   `json:"logPrompts"` // Always false by default for privacy
+}
+
+// MarshalJSON redacts any password in ProxyURL so API responses never expose
+// proxy credentials while preserving the readable proxy endpoint.
+func (s ServerConfig) MarshalJSON() ([]byte, error) {
+	type serverAlias ServerConfig
+	out := serverAlias(s)
+	out.ProxyURL = MaskProxyURL(s.ProxyURL)
+	return json.Marshal(out)
 }
 
 type ProviderConfig struct {
@@ -102,7 +112,8 @@ type ModelConfig struct {
 	Alias             string              `json:"alias"` // Short alias exposed to Antigravity, e.g., "minimax-m3.1-flash"
 	Name              string              `json:"name"`  // Human-readable name
 	Enabled           bool                `json:"enabled"`
-	Inputs            []string            `json:"inputs"` // ["text"], ["text","image","video"]
+	Hidden            bool                `json:"hidden,omitempty"` // Keep routable (fallbackOrder/tierMap/subagentRoutes) but omit from the Antigravity catalog and settings.json
+	Inputs            []string            `json:"inputs"`           // ["text"], ["text","image","video"]
 	Reasoning         bool                `json:"reasoning"`
 	Thinking          ThinkingConfig      `json:"thinking"`
 	ContextWindow     int                 `json:"contextWindow"`
@@ -158,8 +169,9 @@ type RoutingConfig struct {
 	MultimodalAutoRoute    bool                           `json:"multimodalAutoRoute"` // Auto-route image/video requests to multimodal model
 	MultimodalModel        string                         `json:"multimodalModel"`     // e.g., "qwen/qwen4-max"
 	FallbackEnabled        bool                           `json:"fallbackEnabled"`
-	FallbackOrder          []string                       `json:"fallbackOrder"`      // Ordered list of "provider/model"
-	PromptCacheControl     bool                           `json:"promptCacheControl"` // Inject Anthropic ephemeral cache_control breakpoints
+	FallbackOrder          []string                       `json:"fallbackOrder"`                // Ordered list of "provider/model"
+	FallbackOnStatuses     []string                       `json:"fallbackOnStatuses,omitempty"` // Extra upstream statuses that continue to the next fallback: "400".."599", "4xx", "5xx", "any". Empty keeps transport errors, 5xx, 429, 408 and context-budget overflow
+	PromptCacheControl     bool                           `json:"promptCacheControl"`           // Inject Anthropic ephemeral cache_control breakpoints
 }
 
 type GuardrailConfig struct {

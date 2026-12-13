@@ -186,6 +186,9 @@ func TestUpdateApplyEndToEndVerifiedStageAndFinish(t *testing.T) {
 	defer releaseSrv.Close()
 
 	targetExe := filepath.Join(dir, "bin", "agy-byom")
+	if runtime.GOOS == "windows" {
+		targetExe += ".exe"
+	}
 	if err := os.MkdirAll(filepath.Dir(targetExe), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -193,9 +196,10 @@ func TestUpdateApplyEndToEndVerifiedStageAndFinish(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Compare against the canonical path the updater uses (macOS /var is a symlink).
 	targetExe, err := filepath.EvalSymlinks(targetExe)
 	if err != nil {
-		t.Fatalf("resolve target path: %v", err)
+		t.Fatal(err)
 	}
 
 	// Mark Antigravity sync active so --sync path is exercised.
@@ -230,13 +234,13 @@ func TestUpdateApplyEndToEndVerifiedStageAndFinish(t *testing.T) {
 	withUpdateTestSeams(t, releaseSrv.URL)
 	osExecutable = func() (string, error) { return targetExe, nil }
 
-	var detachedExe string
-	var detachedArgs []string
-	detachedCalls := 0
-	startDetachedFn = func(exe string, args []string) error {
-		detachedCalls++
-		detachedExe = exe
-		detachedArgs = slices.Clone(args)
+	var helperPath string
+	var helperArgs []string
+	startDetachedFn = func(path string, args []string) error {
+		if helperPath != "" {
+			return fmt.Errorf("second update helper launch: %s", path)
+		}
+		helperPath, helperArgs = path, slices.Clone(args)
 		return nil
 	}
 	waitForPIDExitFn = func(pid int, _ time.Duration) error {
@@ -273,46 +277,33 @@ func TestUpdateApplyEndToEndVerifiedStageAndFinish(t *testing.T) {
 	if err != nil {
 		t.Fatalf("update --yes --json failed: %v (stderr=%s stdout=%s)", err, stderr, stdout)
 	}
-	var res map[string]any
-	if err := json.Unmarshal([]byte(stdout), &res); err != nil {
-		t.Fatalf("decode update JSON: %v (%s)", err, stdout)
-	}
-	if res["ok"] != true || res["targetVersion"] != "99.2.0" {
-		t.Fatalf("unexpected update JSON response: %+v", res)
-	}
+	// On Windows the real launcher starts the staged .exe after the CLI
+	// returns. Capture that invocation, then exercise its actual CLI
+	// handler in-process instead of trying to execute the fixture bytes.
 	if runtime.GOOS == "windows" {
-		staged, ok := res["stagedPath"].(string)
-		if !ok || staged == "" {
-			t.Fatalf("missing staged path in update JSON: %+v", res)
+		var pending map[string]any
+		if err := json.Unmarshal([]byte(stdout), &pending); err != nil {
+			t.Fatalf("decode staged update JSON: %v (%s)", err, stdout)
 		}
-		wantArgs := []string{"_finish-update", "--staged", staged, "--target", targetExe, "--pid", fmt.Sprint(os.Getpid()), "--sync", "--restart"}
-		if detachedCalls != 1 || detachedExe != staged || !slices.Equal(detachedArgs, wantArgs) {
-			t.Fatalf("detached helper = %q %v (%d calls), want %q %v", detachedExe, detachedArgs, detachedCalls, staged, wantArgs)
+		if pending["ok"] != true || pending["applying"] != true || pending["restartScheduled"] != true || pending["targetVersion"] != "99.2.0" {
+			t.Fatalf("unexpected staged update result: %+v", pending)
 		}
-		if res["applying"] != true || res["restartScheduled"] != true || res["needsRestart"] != true {
-			t.Fatalf("unexpected scheduled update JSON response: %+v", res)
+		wantArgs := []string{"_finish-update", "--staged", helperPath, "--target", targetExe, "--pid", fmt.Sprint(os.Getpid()), "--sync", "--restart"}
+		if helperPath == "" || !slices.Equal(helperArgs, wantArgs) {
+			t.Fatalf("detached update invocation = %q %v, want %v", helperPath, helperArgs, wantArgs)
 		}
-		if got, err := os.ReadFile(targetExe); err != nil || string(got) != "old-binary" {
-			t.Fatalf("target changed before helper execution: err=%v contents=%q", err, got)
+		if got, err := os.ReadFile(helperPath); err != nil || string(got) != string(newPayload) {
+			t.Fatalf("staged payload mismatch: %q (%v)", got, err)
 		}
-		if got, err := os.ReadFile(staged); err != nil || string(got) != string(newPayload) {
-			t.Fatalf("verified staged payload mismatch: err=%v contents=%q", err, got)
+		if got, err := os.ReadFile(targetExe); err != nil || string(got) != "old-binary" || restarted || len(ranCmds) != 0 {
+			t.Fatalf("update applied before the detached helper ran: %q (%v)", got, err)
 		}
-		if len(ranCmds) != 0 || restarted {
-			t.Fatalf("post-update work ran before helper execution: commands=%v restarted=%v", ranCmds, restarted)
+		osExecutable = func() (string, error) { return helperPath, nil }
+		if err := cmdFinishUpdate(helperArgs[1:]); err != nil {
+			t.Fatalf("finish detached update: %v", err)
 		}
-		// Exercise the helper in-process; never execute the staged test payload.
-		osExecutable = func() (string, error) { return staged, nil }
-		if err := cmdFinishUpdate(detachedArgs[1:]); err != nil {
-			t.Fatalf("scheduled cmdFinishUpdate: %v", err)
-		}
-	} else {
-		if detachedCalls != 0 {
-			t.Fatalf("unexpected detached helper launch on %s", runtime.GOOS)
-		}
-		if res["updated"] != true || res["restarted"] != true {
-			t.Fatalf("unexpected completed update JSON response: %+v", res)
-		}
+	} else if helperPath != "" {
+		t.Fatalf("unexpected detached update: %s", helperPath)
 	}
 	gotBin, err := os.ReadFile(targetExe)
 	if err != nil {
@@ -330,6 +321,17 @@ func TestUpdateApplyEndToEndVerifiedStageAndFinish(t *testing.T) {
 	}
 	if len(ranCmds) != len(wantCmds) || !slices.Equal(ranCmds[0], wantCmds[0]) || !slices.Equal(ranCmds[1], wantCmds[1]) {
 		t.Fatalf("post-update commands = %v, want %v", ranCmds, wantCmds)
+	}
+
+	if runtime.GOOS == "windows" {
+		return // The staged JSON was asserted above; the helper finishes without JSON.
+	}
+	var res map[string]any
+	if err := json.Unmarshal([]byte(stdout), &res); err != nil {
+		t.Fatalf("decode update JSON: %v (%s)", err, stdout)
+	}
+	if res["ok"] != true || res["updated"] != true || res["restarted"] != true || res["targetVersion"] != "99.2.0" {
+		t.Fatalf("unexpected update JSON response: %+v", res)
 	}
 }
 

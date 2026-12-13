@@ -25,13 +25,13 @@ func sanitizeToolPairs(messages []AnthropicMessage) []AnthropicMessage {
 		nextResults := map[string]bool{}
 		if i+1 < len(messages) && messages[i+1].Role == "user" {
 			for _, b := range messages[i+1].Content {
-				if b.Type == "tool_result" {
+				if b.Type == "tool_result" && b.ToolUseID != "" {
 					nextResults[b.ToolUseID] = true
 				}
 			}
 		}
 		for j, b := range messages[i].Content {
-			if b.Type == "tool_use" && !nextResults[b.ID] {
+			if b.Type == "tool_use" && (b.ID == "" || !nextResults[b.ID]) {
 				messages[i].Content[j] = toolUseAsText(b)
 			}
 		}
@@ -49,15 +49,17 @@ func sanitizeToolPairs(messages []AnthropicMessage) []AnthropicMessage {
 		prevUses := map[string]bool{}
 		if i > 0 && messages[i-1].Role == "assistant" {
 			for _, b := range messages[i-1].Content {
-				if b.Type == "tool_use" {
+				if b.Type == "tool_use" && b.ID != "" {
 					prevUses[b.ID] = true
 				}
 			}
 		}
+		seenResults := map[string]bool{}
 		var results, others []AnthropicContentBlock
 		for _, b := range messages[i].Content {
 			switch {
-			case b.Type == "tool_result" && prevUses[b.ToolUseID]:
+			case b.Type == "tool_result" && b.ToolUseID != "" && prevUses[b.ToolUseID] && !seenResults[b.ToolUseID]:
+				seenResults[b.ToolUseID] = true
 				results = append(results, b)
 			case b.Type == "tool_result":
 				others = append(others, toolResultAsText(b))

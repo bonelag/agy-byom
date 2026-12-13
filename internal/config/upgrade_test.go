@@ -40,7 +40,7 @@ func TestDefaultPresetModalities(t *testing.T) {
 		name  string
 		image bool
 	}{
-		{"anthropic", true}, {"openai", true}, {"openai-responses", true}, {"openrouter", true}, {"gemini", true}, {"kimi", true}, {"chatgpt", true}, {"kiro", true},
+		{"anthropic", true}, {"openai", true}, {"openai-responses", true}, {"openrouter", true}, {"aimlapi", true}, {"gemini", true}, {"kimi", true}, {"chatgpt", true}, {"kiro", true},
 		{"deepseek", false}, {"groq", false}, {"together", false}, {"fireworks", false}, {"qwen", false}, {"zai", false}, {"ollama", false}, {"lmstudio", false}, {"vllm", false}, {"llamacpp", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

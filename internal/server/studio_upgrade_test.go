@@ -207,29 +207,33 @@ func TestStudioRoutingAdvancedControls(t *testing.T) {
 const fs = require('fs'), vm = require('vm'), assert = require('assert');
 const html = fs.readFileSync(process.argv[1], 'utf8');
 const source = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/\binit\(\);\s*$/, '');
-for (const id of ['rt-compaction-effort', 'agy-enable-trim']) assert.ok(html.includes('id="' + id + '"'), 'missing visible control ' + id);
+for (const id of ['rt-compaction-effort', 'agy-enable-trim', 'srv-proxy-url']) assert.ok(html.includes('id="' + id + '"'), 'missing visible control ' + id);
 assert.ok(!html.includes('agy-native-checkpointer') && !html.includes('agy-disable-trim'));
 const elements = {};
-const ids = ['rt-default','rt-flash','rt-flash-lite','rt-pro','rt-bg-model','rt-mm-model','rt-bg-guard','rt-bg-effort','rt-compaction-effort','rt-mm-route','rt-fallback-enabled','rt-fallback-order','rt-prompt-cache','rt-subagent-enabled','gd-rpm','gd-concurrent','gd-breaker-limit','gd-breaker-cooldown','gd-retries','srv-port','srv-allow-lan','agy-settings-path','agy-prefix','agy-ide-settings-path','agy-unlock-orch','agy-enable-trim'];
+const ids = ['rt-default','rt-flash','rt-flash-lite','rt-pro','rt-bg-model','rt-mm-model','rt-bg-guard','rt-bg-effort','rt-compaction-effort','rt-mm-route','rt-fallback-enabled','rt-fallback-order','rt-prompt-cache','rt-subagent-enabled','gd-rpm','gd-concurrent','gd-breaker-limit','gd-breaker-cooldown','gd-retries','srv-port','srv-proxy-url','srv-allow-lan','agy-settings-path','agy-prefix','agy-ide-settings-path','agy-unlock-orch','agy-enable-trim'];
 for (const id of ids) elements['#' + id] = { id, value: '', checked: false, type: id.startsWith('agy-') ? 'checkbox' : 'text', closest: () => null };
 const transfer = { id: 'transfer-mode', type: 'text', value: 'replace', closest: () => ({}) };
 elements['#sub-routing'] = { querySelectorAll: () => [elements['#rt-compaction-effort']] };
 elements['#sub-integration'] = { querySelectorAll: () => [] };
-elements['#panel-advanced'] = { querySelectorAll: () => [elements['#agy-enable-trim'], transfer] };
+elements['#panel-advanced'] = { querySelectorAll: () => [elements['#agy-enable-trim'], elements['#srv-proxy-url'], transfer] };
 const ctx = { console, setInterval: () => {}, document: { activeElement: null, querySelector: (s) => elements[s] || null } };
 vm.runInNewContext(source + '\nfillSelect = (el, value) => { el.value = value; }; renderSubagentRoutingForm = () => {}; globalThis.test = { state, renderRoutingForm, collectRoutingAndSync, captureRoutingFormValues };', ctx);
 const { state, renderRoutingForm, collectRoutingAndSync, captureRoutingFormValues } = ctx.test;
-state.config = { providers: [], routing: { compactionEffort: 'low' }, guardrails: {}, server: {}, antigravity: { enableContextTrim: true } };
+state.config = { providers: [], routing: { compactionEffort: 'low' }, guardrails: {}, server: { proxyUrl: 'socks5h://127.0.0.1:1080' }, antigravity: { enableContextTrim: true } };
 renderRoutingForm();
 assert.strictEqual(elements['#rt-compaction-effort'].value, 'low');
+assert.strictEqual(elements['#srv-proxy-url'].value, 'socks5h://127.0.0.1:1080');
 assert.strictEqual(elements['#agy-enable-trim'].checked, true);
 elements['#rt-compaction-effort'].value = 'off';
+elements['#srv-proxy-url'].value = '  http://127.0.0.1:7890  ';
 elements['#agy-enable-trim'].checked = false;
 collectRoutingAndSync();
 assert.strictEqual(state.config.routing.compactionEffort, 'off');
+assert.strictEqual(state.config.server.proxyUrl, 'http://127.0.0.1:7890');
 assert.strictEqual(state.config.antigravity.enableContextTrim, false);
 const snapshot = captureRoutingFormValues();
 assert.ok(snapshot.values['agy-enable-trim']);
+assert.ok(snapshot.values['srv-proxy-url']);
 assert.strictEqual(snapshot.values['transfer-mode'], undefined);
 `
 	cmd := exec.Command(node, "-e", script, "../../plugin/sidecars/byom_studio/ui.html")

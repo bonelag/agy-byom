@@ -525,6 +525,14 @@ func inputPartTypeForRole(role string) string {
 func sanitizeCodexReplayItems(items []any) []any {
 	out := make([]any, 0, len(items))
 	for _, it := range items {
+		if msg, ok := it.(ResponsesInputMessage); ok {
+			if s, ok := msg.Content.(string); ok {
+				msg.Type = "message"
+				msg.Content = []ResponsesInputPart{{Type: inputPartTypeForRole(msg.Role), Text: s}}
+			}
+			out = append(out, msg)
+			continue
+		}
 		m, ok := it.(map[string]any)
 		if !ok {
 			out = append(out, it)
@@ -588,39 +596,58 @@ func responsesPrefixHasMessage(prefix []json.RawMessage) bool {
 
 // sanitizeResponsesInput strips orphaned function_call items (without a matching
 // function_call_output) and orphaned function_call_output items (without a
-// preceding function_call) so cancelled or truncated turns never trigger HTTP 400.
+// preceding function_call), and demotes duplicate function_call_output items
+// for the same call_id to user text so cancelled or truncated turns never trigger HTTP 400.
 func sanitizeResponsesInput(items []any) []any {
-	extractCallMeta := func(item any) (typ string, callID string) {
+	extractCallMeta := func(item any) (typ, callID, output string) {
 		switch v := item.(type) {
 		case ResponsesFunctionCallItem:
-			return "function_call", v.CallID
+			return "function_call", v.CallID, ""
 		case ResponsesFunctionOutputItem:
-			return "function_call_output", v.CallID
+			return "function_call_output", v.CallID, v.Output
 		case map[string]any:
 			t, _ := v["type"].(string)
 			c, _ := v["call_id"].(string)
-			return t, c
+			var outStr string
+			if s, ok := v["output"].(string); ok {
+				outStr = s
+			} else if v["output"] != nil {
+				raw, _ := json.Marshal(v["output"])
+				outStr = string(raw)
+			}
+			return t, c, outStr
 		}
-		return "", ""
+		return "", "", ""
 	}
 	hasOutput := make(map[string]bool)
 	hasCall := make(map[string]bool)
 	for _, it := range items {
-		t, cid := extractCallMeta(it)
+		t, cid, _ := extractCallMeta(it)
 		if t == "function_call" && cid != "" {
 			hasCall[cid] = true
 		} else if t == "function_call_output" && cid != "" {
 			hasOutput[cid] = true
 		}
 	}
+	seenOutput := make(map[string]bool)
 	out := make([]any, 0, len(items))
 	for _, it := range items {
-		t, cid := extractCallMeta(it)
+		t, cid, output := extractCallMeta(it)
 		if t == "function_call" && !hasOutput[cid] {
 			continue
 		}
-		if t == "function_call_output" && !hasCall[cid] {
-			continue
+		if t == "function_call_output" {
+			if !hasCall[cid] {
+				continue
+			}
+			if seenOutput[cid] {
+				out = append(out, ResponsesInputMessage{
+					Role:    "user",
+					Content: "[Earlier tool result]\n" + truncate(output, 8000),
+				})
+				continue
+			}
+			seenOutput[cid] = true
 		}
 		out = append(out, it)
 	}
@@ -1079,15 +1106,29 @@ func extractResponsesCompletedParts(resp *ResponsesObject, officialOpenAI bool, 
 			prefix = append(prefix, raw)
 		case "function_call":
 			args := NormalizeOutgoingToolCall(item.Name, decodeToolArgs(item.Arguments), toolCtx)
+			callID := strings.TrimSpace(item.CallID)
+			if callID == "" {
+				callID = deterministicToolID(0, len(parts), len(parts), item.Name)
+			}
 			if officialOpenAI && len(prefix) > 0 && canReplayResponsesPrefix(prefix) {
-				cache.storeResponses(item.CallID, item.Name, args, raw, prefix)
+				callRaw := raw
+				if strings.TrimSpace(item.CallID) == "" {
+					var callMap map[string]any
+					if json.Unmarshal(raw, &callMap) == nil {
+						callMap["call_id"] = callID
+						if updated, err := json.Marshal(callMap); err == nil {
+							callRaw = updated
+						}
+					}
+				}
+				cache.storeResponses(callID, item.Name, args, callRaw, prefix)
 			}
 			sig := PlaceholderThoughtSignature
 			prefix = nil
 			parts = append(parts, GeminiPart{
 				ThoughtSignature: sig,
 				FunctionCall: &GeminiFunctionCall{
-					ID:   item.CallID,
+					ID:   callID,
 					Name: item.Name,
 					Args: args,
 				},
