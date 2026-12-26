@@ -84,6 +84,40 @@ func TestGeminiToResponsesAndSubscriptionMode(t *testing.T) {
 	}
 }
 
+func TestResponsesInputTokenAccounting(t *testing.T) {
+	for _, tc := range []struct {
+		name, details           string
+		ordinary, reads, writes int
+	}{
+		{"mixed lifetimes", `{"cached_tokens":4000,"cache_write_tokens":7000,"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}}`, 1000, 4000, 7000},
+		{"reads only", `{"cached_tokens":4000}`, 8000, 4000, 0},
+		{"writes only", `{"cache_write_tokens":7000}`, 5000, 0, 7000},
+		{"no details", `null`, 12000, 0, 0},
+		{"excess reads", `{"cached_tokens":13000,"cache_write_tokens":10}`, 0, 12000, 0},
+		{"excess writes", `{"cached_tokens":4000,"cache_write_tokens":9000}`, 0, 4000, 8000},
+		{"negative counts", `{"cached_tokens":-1,"cache_write_tokens":-2}`, 12000, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp ResponsesObject
+			raw := `{"usage":{"input_tokens":12000,"output_tokens":25,"input_tokens_details":` + tc.details + `}}`
+			if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+				t.Fatal(err)
+			}
+			out, usage, err := ResponsesUnaryToGemini(&resp, "openai/gpt-5.4", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if usage.InputTokens != tc.ordinary || usage.CacheReadTokens != tc.reads || usage.CacheCreationToken != tc.writes {
+				t.Errorf("ordinary/read/write = %d/%d/%d, want %d/%d/%d", usage.InputTokens, usage.CacheReadTokens, usage.CacheCreationToken, tc.ordinary, tc.reads, tc.writes)
+			}
+			m := out.UsageMetadata
+			if m == nil || m.PromptTokenCount != 12000 || m.TotalTokenCount != 12025 || m.CachedContentTokenCount != tc.reads {
+				t.Errorf("unexpected Gemini usage: %+v", m)
+			}
+		})
+	}
+}
+
 func TestStreamResponsesToGeminiWithReasoningReplay(t *testing.T) {
 	sse := strings.Join([]string{
 		`data: {"type":"response.created","response":{"id":"resp_1"}}`,

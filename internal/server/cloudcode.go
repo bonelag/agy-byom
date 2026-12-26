@@ -52,6 +52,7 @@ type catalogSnapshot struct {
 	occupiedKeys map[string]bool
 	usedSlots    map[string]bool
 	useGrouped   bool
+	injected     int // BYOM catalog entries added to this response
 }
 
 func newCloudCodeClient() *cloudCodeClient {
@@ -233,9 +234,14 @@ func (s *Server) handleCloudCode(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		switch r.URL.Path {
 		case "/v1internal:fetchAvailableModels":
-			s.proxyUpstreamAndMutateJSON(w, r, upstreams, true, func(doc map[string]any, cfg config.Config) {
-				s.cloudCode.setCatalogSnapshot(injectBYOMModelsIntoCatalog(doc, cfg))
+			rec := &statusCapture{ResponseWriter: w}
+			injected := 0
+			s.proxyUpstreamAndMutateJSON(rec, r, upstreams, true, func(doc map[string]any, cfg config.Config) {
+				snap := injectBYOMModelsIntoCatalog(doc, cfg)
+				injected = snap.injected
+				s.cloudCode.setCatalogSnapshot(snap)
 			})
+			s.catalogFetches.record(r.UserAgent(), rec.code(), injected, time.Now())
 			return
 		case "/v1internal:listExperiments":
 			s.proxyUpstreamAndMutateJSON(w, r, upstreams, true, func(doc map[string]any, cfg config.Config) {
@@ -689,7 +695,7 @@ func populateBYOMCatalog(
 				}
 				variantKey := baseKey + "-" + lvl.suffix
 				if modelsMap != nil {
-					modelsMap[variantKey] = buildCatalogModelEntry(slot, modelURL, m, cfg, fmt.Sprintf("%s (%s)", displayName, lvl.display), lvl.levelNum, checkpointerTemplate)
+					modelsMap[variantKey] = buildCatalogModelEntry(slot, modelURL, p, m, cfg, fmt.Sprintf("%s (%s)", displayName, lvl.display), lvl.levelNum, checkpointerTemplate)
 				}
 				idx := len(variantKeys)
 				variantKeys = append(variantKeys, variantKey)
@@ -744,7 +750,7 @@ func populateBYOMCatalog(
 				continue
 			}
 			if modelsMap != nil {
-				modelsMap[baseKey] = buildCatalogModelEntry(slot, modelURL, m, cfg, displayName, thinkingLevelNumForSuffix(defSuffix), checkpointerTemplate)
+				modelsMap[baseKey] = buildCatalogModelEntry(slot, modelURL, p, m, cfg, displayName, thinkingLevelNumForSuffix(defSuffix), checkpointerTemplate)
 			}
 			res.addedKeys = append(res.addedKeys, baseKey)
 			res.emittedPlans = append(res.emittedPlans, planned)
@@ -787,7 +793,7 @@ func injectOrdinaryBYOMCatalog(doc map[string]any, cfg config.Config) catalogSna
 				defSuffix := resolveFlatThinkingSuffix(orch.model, orch.levels)
 				if modelURL, safe := catalogModelURL(res.index, cfg, orch.provider.ID, orch.wireID, orch.model, defSuffix); safe {
 					if slot := allocSlot(); slot != "" {
-						entry := buildCatalogModelEntry(slot, modelURL, orch.model, cfg, "Orchestrator", thinkingLevelNumForSuffix(defSuffix), checkpointerTemplate)
+						entry := buildCatalogModelEntry(slot, modelURL, orch.provider, orch.model, cfg, "Orchestrator", thinkingLevelNumForSuffix(defSuffix), checkpointerTemplate)
 						entry["recommended"] = false
 						modelsMap[placeholderKey] = entry
 						res.addedKeys = append(res.addedKeys, placeholderKey)
@@ -805,6 +811,7 @@ func injectOrdinaryBYOMCatalog(doc map[string]any, cfg config.Config) catalogSna
 		occupiedKeys: occupiedKeys,
 		usedSlots:    usedSlots,
 		useGrouped:   useGrouped,
+		injected:     len(res.addedKeys),
 	}
 }
 
@@ -1270,7 +1277,7 @@ func byomDefaultThinkingLevelNum(m config.ModelConfig) int {
 	return thinkingLevelNumForSuffix(resolveFlatThinkingSuffix(m, pickDisplayThinkingLevels(m)))
 }
 
-func buildCatalogModelEntry(slot string, modelURL string, m config.ModelConfig, cfg config.Config, displayName string, thinkingLevel int, checkpointerTemplate map[string]any) map[string]any {
+func buildCatalogModelEntry(slot string, modelURL string, p config.ProviderConfig, m config.ModelConfig, cfg config.Config, displayName string, thinkingLevel int, checkpointerTemplate map[string]any) map[string]any {
 	supportsImg := m.SupportsMedia("image") || cfg.Routing.MultimodalAutoRoute
 	supportsVid := m.SupportsMedia("video") || cfg.Routing.MultimodalAutoRoute
 
@@ -1319,6 +1326,9 @@ func buildCatalogModelEntry(slot string, modelURL string, m config.ModelConfig, 
 		"quotaInfo": map[string]any{
 			"remainingFraction": 1.0,
 		},
+	}
+	if icon := modelIconDetails(p, m); icon != nil {
+		entry["iconDetails"] = icon
 	}
 	if m.Reasoning {
 		entry["thinkingLevel"] = thinkingLevel

@@ -29,7 +29,7 @@ ARCH="$(uname -m)"
 case "${OS}" in
   Linux)  OS=linux ;;
   Darwin) OS=darwin ;;
-  *) die "Unsupported OS: ${OS}. On Windows use install.ps1 from the repo." ;;
+  *) die "Unsupported OS: ${OS}. On Windows use \`npx.cmd -y agy-byom@latest install\`, get.cmd, or install.cmd." ;;
 esac
 case "${ARCH}" in
   x86_64|amd64) ARCH=amd64 ;;

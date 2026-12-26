@@ -27,12 +27,17 @@ func isolateSyncEnv(t *testing.T) (dir string, cfg config.Config) {
 	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "xdg"))
 	t.Setenv("SHELL", "/bin/sh")
-	t.Cleanup(setWindowsEnvStoreForTest(newMemWindowsEnvStore()))
 
 	cfg = config.DefaultConfig()
 	cfg.Antigravity.SettingsPath = filepath.Join(dir, "settings.json")
 	cfg.Antigravity.IDESettingsPath = filepath.Join(dir, "ide-settings.json")
 	cfg.Antigravity.HubSettingsPath = filepath.Join(dir, "hub-settings.json")
+
+	// Keep tests independent of the agy CLI installed on the host; the legacy
+	// array shape preserves the assertions of the pre-1.5.30 tests.
+	prevProbe := probeCustomModelsShape
+	probeCustomModelsShape = func() (customModelsShape, bool) { return customModelsArray, true }
+	t.Cleanup(func() { probeCustomModelsShape = prevProbe })
 	return dir, cfg
 }
 
@@ -307,6 +312,10 @@ func TestApplyCLISettingsBackupFailLeavesFileUntouched(t *testing.T) {
 
 func TestApplyIDESettingsBackupFailLeavesFileUntouched(t *testing.T) {
 	_, cfg := isolateSyncEnv(t)
+	cfg.Providers = []config.ProviderConfig{{
+		ID: "p", Enabled: true, API: "openai-compatible", BaseURL: "https://x.test/v1",
+		Models: []config.ModelConfig{{ID: "m", Enabled: true}},
+	}}
 	original := `{"editor.fontSize":14}`
 	if err := os.WriteFile(cfg.Antigravity.IDESettingsPath, []byte(original), 0o600); err != nil {
 		t.Fatal(err)

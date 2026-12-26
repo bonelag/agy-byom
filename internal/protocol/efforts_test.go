@@ -57,11 +57,32 @@ func TestKiroThinkingBudgetMaxAndUltra(t *testing.T) {
 	}
 }
 
-func TestOpenAIEffortMapsMaxAndUltraToHigh(t *testing.T) {
-	for _, effort := range []string{"max", "ultra"} {
-		if got := mapOpenAIEffort(effort); got != "high" {
-			t.Errorf("mapOpenAIEffort(%q) = %q, want high", effort, got)
-		}
+func TestOpenAIEffortMapping(t *testing.T) {
+	full := []string{"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+	for _, tc := range []struct {
+		name      string
+		effort    string
+		supported []string
+		want      string
+	}{
+		{name: "minimal", effort: "minimal", want: "low"},
+		{name: "low", effort: "low", want: "low"},
+		{name: "medium", effort: "medium", want: "medium"},
+		{name: "high", effort: "high", want: "high"},
+		{name: "bogus", effort: "bogus", want: "high"},
+		{name: "xhigh-undeclared", effort: "xhigh", want: "high"},
+		{name: "max-undeclared", effort: "max", want: "high"},
+		{name: "ultra-undeclared", effort: "ultra", want: "high"},
+		{name: "max-declared", effort: "max", supported: []string{"low", "high", "max"}, want: "max"},
+		{name: "ultra-declared", effort: "ultra", supported: full, want: "ultra"},
+		{name: "xhigh-declared-mixed-case", effort: "XHigh", supported: full, want: "xhigh"},
+		{name: "max-not-declared-in-narrow-list", effort: "max", supported: []string{"low", "medium", "high"}, want: "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mapOpenAIEffort(tc.effort, tc.supported); got != tc.want {
+				t.Errorf("mapOpenAIEffort(%q, %v) = %q, want %q", tc.effort, tc.supported, got, tc.want)
+			}
+		})
 	}
 }
 

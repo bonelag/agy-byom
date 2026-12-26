@@ -22,7 +22,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
-          cache: true
+          cache: false
       - name: Check formatting and plugin sync
         shell: bash
         run: |
@@ -63,6 +63,25 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
-          cache: true
+          cache: false
       - name: Cross-compile all platforms
         run: make cross
+
+  npm-installer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Syntax
+        shell: bash
+        run: |
+          for f in packages/npm/agy-byom/bin/*.js packages/npm/agy-byom/lib/*.js; do node --check "$f"; done
+      - name: Test
+        working-directory: packages/npm/agy-byom
+        run: npm test

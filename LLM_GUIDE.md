@@ -1,5 +1,5 @@
 <p align="right">
-  <a href="README.md">English README</a> · <a href="README.vi.md">Tiếng Việt</a> · <strong>For LLMs / AI Agents</strong>
+  <a href="README.md">English README</a> · <a href="README.vi.md">Tiếng Việt</a> · <a href="README.zh-CN.md">简体中文</a> · <strong>For LLMs / AI Agents</strong>
 </p>
 
 # agy-byom — Guide for LLMs & AI Agents
@@ -36,7 +36,7 @@
 | `agy-byom chatgpt status --json` | ChatGPT Subscription pool health and quotas |
 | `agy-byom sync-antigravity` | Re-apply integration across App 2.0, IDE, and CLI |
 
-Supported `--preset` values: `anthropic`, `openai`, `openai-responses`, `openrouter`, `aimlapi`, `deepseek`, `groq`, `together`, `fireworks`, `gemini`, `qwen`, `zai`, `kimi`, `kiro`, `ollama`, `lmstudio`, `chatgpt`.
+Supported `--preset` values: `anthropic`, `openai`, `openai-responses`, `openrouter`, `aimlapi`, `undersky`, `deepseek`, `groq`, `together`, `fireworks`, `gemini`, `qwen`, `zai`, `kimi`, `kiro`, `ollama`, `lmstudio`, `chatgpt`.
 
 ## Bug-report playbook (5 steps, strictly opt-in)
 

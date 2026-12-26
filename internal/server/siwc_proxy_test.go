@@ -128,6 +128,136 @@ func siwcTestTarget(srv *Server) router.ResolvedTarget {
 	return router.ResolvedTarget{Provider: p, Model: p.Models[0], Ref: p.ID + "/" + p.Models[0].ID, Reason: "direct"}
 }
 
+func TestSubscriptionCacheAffinity(t *testing.T) {
+	for _, dialect := range []string{"siwc", "codex"} {
+		t.Run(dialect, func(t *testing.T) {
+			issuer := newFakeSIWCIssuer(t)
+			capture := &codexCapture{}
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				capture.record(r)
+				if dialect == "siwc" {
+					// The subscription endpoint can return SSE without a Content-Type.
+					w.Header()["Content-Type"] = nil
+					_, _ = fmt.Fprintln(w, `data: {"type":"response.completed","response":{"id":"resp","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"pong"}]}]}}`)
+					return
+				}
+				codexSSE(w, "pong")
+			}))
+			defer backend.Close()
+			factory := newSIWCTestServer
+			if dialect == "codex" {
+				factory = newCodexTestServer
+			}
+			srv := factory(t, issuer, backend.URL)
+			target := siwcTestTarget(srv)
+			target.Model.ID = "gpt-6.3-astra"
+			cfg := srv.store.Get()
+			cfg.Routing.PromptCacheControl = true
+			probe := func(id, question string, stream bool) string {
+				t.Helper()
+				req := &protocol.GeminiRequest{SessionID: id,
+					SystemInstruction: &protocol.GeminiContent{Parts: []protocol.GeminiPart{{Text: "Stable system rules"}}},
+					Contents:          []protocol.GeminiContent{{Role: "user", Parts: []protocol.GeminiPart{{Text: question}}}},
+				}
+				rec := httptest.NewRecorder()
+				status, _, _, _, _, err := srv.executeResponsesTarget(t.Context(), rec, cfg, req, target, stream, stream)
+				if err != nil || status != 200 || !strings.Contains(rec.Body.String(), "pong") || (!stream && !json.Valid(rec.Body.Bytes())) {
+					t.Fatalf("downstream stream=%v, status=%d, err=%v", stream, status, err)
+				}
+				capture.mu.Lock()
+				defer capture.mu.Unlock()
+				i := len(capture.headers) - 1
+				h, body := capture.headers[i], capture.payloads[i]
+				if h.Get("Accept") != "text/event-stream" || body["stream"] != true || body["store"] != false {
+					t.Fatal("subscription must stream without storing")
+				}
+				sid := h.Get("session-id")
+				if !cfg.Routing.PromptCacheControl || target.SkipCache {
+					if sid != "" || body["prompt_cache_key"] != nil {
+						t.Error("skipped cache received affinity or an accounting key")
+					}
+					return sid
+				}
+				input, _ := body["input"].([]any)
+				if len(input) == 0 {
+					t.Fatal("empty Responses input")
+				}
+				first, _ := input[0].(map[string]any)
+				if first["role"] != "developer" {
+					t.Error("missing leading developer rules")
+				}
+				if sid == "" || (id != "" && strings.Contains(sid, id)) || body["prompt_cache_key"] == nil {
+					t.Errorf("expected opaque session-id and cache key; header=%q", sid)
+				}
+				if dialect == "codex" && h.Get("session_id") != sid {
+					t.Error("legacy Codex affinity differs")
+				}
+				if dialect == "siwc" && (h.Get("session_id") != "" || h.Get("originator") != "") {
+					t.Error("SIWC received Codex-only headers")
+				}
+				if b, _ := json.Marshal(body); strings.Contains(string(b), "prompt_cache_breakpoint") || strings.Contains(string(b), "prompt_cache_options") {
+					t.Error("subscription does not accept explicit breakpoints")
+				}
+				return sid
+			}
+			a := probe("private-session-A", "first", true)
+			if probe("private-session-A", "next", true) != a || probe("private-session-B", "next", true) == a {
+				t.Error("affinity must follow the conversation, not the changing question")
+			}
+			if probe("", "first", true) != probe("", "next", false) {
+				t.Error("unscoped calls lost the existing stable bucket")
+			}
+			artA := probe("", "Artifact Directory Path: /private/first", true)
+			if artA == probe("", "Artifact Directory Path: /private/second", true) || strings.Contains(artA, "private") {
+				t.Error("artifact scopes were merged or disclosed")
+			}
+			target.SkipCache = true
+			probe("private-session-A", "summary", true)
+			target.SkipCache = false
+			cfg.Routing.PromptCacheControl = false
+			probe("private-session-A", "uncached", true)
+		})
+	}
+}
+
+func TestSIWCProviderProbesFollowAccount(t *testing.T) {
+	issuer := newFakeSIWCIssuer(t)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if json.NewDecoder(r.Body).Decode(&body) != nil || r.URL.Path != "/v1/responses" || body["stream"] != true || body["store"] != false || r.Header.Get("Accept") != "text/event-stream" || r.Header.Get("originator") != "" {
+			http.Error(w, "SIWC probe used the wrong endpoint, headers or stream mode", http.StatusBadRequest)
+			return
+		}
+		if body["tools"] == nil {
+			codexSSE(w, "OK")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintln(w, `data: {"type":"response.completed","response":{"id":"probe","status":"completed","output":[{"type":"function_call","call_id":"test-call","name":"ping_check","arguments":"{}"}]}}`)
+	}))
+	defer backend.Close()
+	srv := newSIWCTestServer(t, issuer, backend.URL+"/stale-provider-url")
+	srv.siwc.SetResourceURLForTest(backend.URL + "/v1")
+	local := httptest.NewServer(srv.Handler())
+	defer local.Close()
+	for _, action := range []string{"test", "test-tools"} {
+		t.Run(action, func(t *testing.T) {
+			res, err := local.Client().Post(local.URL+"/api/v1/providers/"+action, "application/json", strings.NewReader(`{"providerId":"chatgpt-sub","modelId":"gpt-test"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			var out map[string]any
+			if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+				t.Fatal(err)
+			}
+			if out["ok"] != true || (action == "test-tools" && out["toolName"] != "ping_check") {
+				t.Fatalf("probe result: %v", out)
+			}
+		})
+	}
+}
+
 // L10: an upstream 401 on the subscription path must trigger exactly one
 // refresh-token exchange and one retry with the fresh bearer token, even when
 // MaxRetries is 0 (the auth retry does not consume upstream retry slots).

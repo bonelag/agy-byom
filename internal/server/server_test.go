@@ -1092,7 +1092,7 @@ func TestSubagentRoutingTelemetryTracksActualChatWireEffort(t *testing.T) {
 		wantModel       string
 		wantEffort      string
 	}{
-		{name: "routed research", routingEnabled: true, model: "direct-model", userText: "Investigate this topic", wantModel: "routed-model", wantEffort: "high"},
+		{name: "routed research", routingEnabled: true, model: "direct-model", userText: "Investigate this topic", wantModel: "routed-model", wantEffort: "max"},
 		{name: "disabled keeps direct model but tags mode", routingEnabled: false, model: "direct-model", userText: "Investigate this topic", wantModel: "direct-model", wantEffort: "medium"},
 		{name: "background guard beats route and suffix", routingEnabled: true, backgroundGuard: true, model: "direct-model@high", userText: "Generate a short title for this conversation", wantModel: "direct-model", wantEffort: "low"},
 	} {

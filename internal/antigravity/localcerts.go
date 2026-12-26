@@ -245,7 +245,7 @@ func readSystemCABundle(excludePath string) []byte {
 			return raw
 		}
 	}
-	return nil
+	return readPlatformSystemCABundle()
 }
 
 func randomSerial() (*big.Int, error) {

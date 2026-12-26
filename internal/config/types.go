@@ -47,10 +47,11 @@ type ProviderConfig struct {
 	ID            string            `json:"id"`
 	Name          string            `json:"name"`
 	Enabled       bool              `json:"enabled"`
-	API           string            `json:"api"`                 // "anthropic-messages", "openai-compatible", or "openai-responses"
-	BaseURL       string            `json:"baseUrl"`             // e.g., https://api.example.com
-	AuthType      string            `json:"auth"`                // "apiKey", "bearer", "none", or "chatgpt-oauth"
-	APIKey        SecretString      `json:"apiKey"`              // Redacted on standard MarshalJSON
+	API           string            `json:"api"`     // "anthropic-messages", "openai-compatible", or "openai-responses"
+	BaseURL       string            `json:"baseUrl"` // e.g., https://api.example.com
+	AuthType      string            `json:"auth"`    // "apiKey", "bearer", "none", or "chatgpt-oauth"
+	APIKey        SecretString      `json:"apiKey"`  // Redacted on standard MarshalJSON
+	FastMode      bool              `json:"fastMode,omitempty"`
 	AccountID     string            `json:"accountId,omitempty"` // Linked OAuth account ID (for chatgpt-oauth)
 	CustomHeaders map[string]string `json:"customHeaders,omitempty"`
 	Source        string            `json:"source,omitempty"` // "manual", "local", or "chatgpt"
@@ -197,6 +198,11 @@ type AntigravityConfig struct {
 	// with BYOM models. Opt-in; off by default. When on, BYOM models also lead
 	// the orchestrator/executor role lists so they become the silent defaults.
 	UnlockOrchestrator bool `json:"unlockOrchestrator"`
+	// VSCodeExtension extends the desktop env hook to Visual Studio Code
+	// (stable + Insiders) so the google.google-antigravity extension's
+	// `agy --hub` reaches the gateway. Opt-in: VS Code exposes the variables to
+	// its whole Extension Host, not only the Antigravity extension.
+	VSCodeExtension bool `json:"vscodeExtension,omitempty"`
 	// ExtraOrchestrators appends native model IDs (e.g. "gemini-4-hydrogen")
 	// to Antigravity's orchestrator-model-roles orchestrators allowlist.
 	ExtraOrchestrators []string `json:"extraOrchestrators,omitempty"`

@@ -27,7 +27,7 @@ const (
 	CodexCallbackAddr   = "127.0.0.1:1455"
 	CodexRedirectURI    = "http://localhost:1455/auth/callback"
 	DefaultCodexBaseURL = "https://chatgpt.com/backend-api/codex"
-	CodexCLIVersion     = "0.167.1"
+	CodexCLIVersion     = "0.177.3"
 	CodexOriginator     = "codex_cli_rs"
 )
 
@@ -83,6 +83,7 @@ type ChatGPTModelInfo struct {
 	ID               string   `json:"id"`
 	Name             string   `json:"name"`
 	ContextWindow    int      `json:"contextWindow,omitempty"`
+	MaxTokens        int      `json:"maxTokens,omitempty"`
 	Reasoning        bool     `json:"reasoning"`
 	ReasoningEfforts []string `json:"reasoningEfforts,omitempty"`
 	DefaultEffort    string   `json:"defaultEffort,omitempty"`
@@ -92,9 +93,10 @@ type ChatGPTModelInfo struct {
 // ApplyCodexHeaders stamps the headers the ChatGPT Codex backend expects from
 // the official CLI. accountID/sessionID may be empty (header then omitted).
 func ApplyCodexHeaders(req *http.Request, accountID, sessionID string) {
+	ver := ResolveCodexCLIVersion()
 	req.Header.Set("originator", CodexOriginator)
-	req.Header.Set("User-Agent", CodexOriginator+"/"+CodexCLIVersion)
-	req.Header.Set("version", CodexCLIVersion)
+	req.Header.Set("User-Agent", CodexOriginator+"/"+ver)
+	req.Header.Set("version", ver)
 	if sessionID != "" {
 		req.Header.Set("session_id", sessionID)
 	}
@@ -170,6 +172,8 @@ func ParseChatGPTModels(raw []byte) ([]ChatGPTModelInfo, error) {
 			Name                      string          `json:"name"`
 			Visibility                string          `json:"visibility"`
 			ContextWindow             int             `json:"context_window"`
+			MaxOutputTokens           int             `json:"max_output_tokens"`
+			MaxTokens                 int             `json:"max_tokens"`
 			DefaultReasoningLevel     string          `json:"default_reasoning_level"`
 			SupportedReasoningEfforts json.RawMessage `json:"supported_reasoning_efforts"`
 			SupportedReasoningLevels  json.RawMessage `json:"supported_reasoning_levels"`
@@ -207,10 +211,15 @@ func ParseChatGPTModels(raw []byte) ([]ChatGPTModelInfo, error) {
 		if name == "" {
 			name = id
 		}
+		maxOut := m.MaxOutputTokens
+		if maxOut == 0 {
+			maxOut = m.MaxTokens
+		}
 		info := ChatGPTModelInfo{
 			ID:            id,
 			Name:          name,
 			ContextWindow: m.ContextWindow,
+			MaxTokens:     maxOut,
 			DefaultEffort: strings.ToLower(strings.TrimSpace(m.DefaultReasoningLevel)),
 		}
 		info.ReasoningEfforts = parseReasoningEfforts(m.SupportedReasoningEfforts)
@@ -448,7 +457,7 @@ func (m *SIWCManager) FetchModels(ctx context.Context, accountID string) ([]Chat
 	}
 	endpoint := strings.TrimRight(m.resourceURL, "/") + "/models"
 	if ti.AuthMode == AuthModeCodex {
-		endpoint = strings.TrimRight(m.codexBaseURL, "/") + "/models?client_version=" + CodexCLIVersion
+		endpoint = strings.TrimRight(m.codexBaseURL, "/") + "/models?client_version=" + ResolveCodexCLIVersion()
 	}
 
 	fetch := func(token string) (int, []byte, error) {

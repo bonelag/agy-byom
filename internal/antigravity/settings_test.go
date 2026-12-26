@@ -3,6 +3,7 @@ package antigravity
 import (
 	"encoding/json"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -123,9 +124,9 @@ func TestCrossPlatformServiceTemplates(t *testing.T) {
 	if q := quoteSystemdArg(`/opt/My "Apps"/agy-byom`); q != `"/opt/My \"Apps\"/agy-byom"` {
 		t.Fatalf("unexpected quoteSystemdArg: %s", q)
 	}
-	vbs := buildWindowsStartupVBS(`C:\Program Files\agy-byom\agy-byom.exe`)
-	if !strings.Contains(vbs, "\r\n") || !strings.Contains(vbs, `C:\Program Files\agy-byom\agy-byom.exe`) {
-		t.Fatalf("unexpected Windows VBS: %q", vbs)
+	winCmd, winArgs, err := buildWindowsRunCommand(`C:\Program Files\agy-byom\agy-byom.exe`)
+	if err != nil || !strings.Contains(winCmd, `C:\Program Files\agy-byom\agy-byom.exe`) || !strings.Contains(winCmd, `serve --supervise`) || len(winArgs) < 2 {
+		t.Fatalf("unexpected Windows Run command: %q %v (err=%v)", winCmd, winArgs, err)
 	}
 }
 
@@ -311,8 +312,11 @@ func TestApplySyncCleansUpWhenNoEnabledModels(t *testing.T) {
 	if _, hasEnv := ideDoc[ideLSEnvKey]; hasEnv {
 		t.Fatalf("expected %s removed when no BYOM models are enabled, got %+v", ideLSEnvKey, ideDoc[ideLSEnvKey])
 	}
-	if stOff.DesktopHook.Installed {
-		t.Fatalf("expected desktop hook uninstalled when no BYOM models or orchestrator overrides are active")
+	// Linux/macOS drop the shell hook. On Windows the launcher and the user
+	// environment stay, so an Antigravity running now still asks the gateway
+	// and re-enabled models show on refresh (desktopHookWanted).
+	if want := runtime.GOOS == "windows"; stOff.DesktopHook.Installed != want {
+		t.Fatalf("desktop hook installed=%v after disabling every model on %s, want %v", stOff.DesktopHook.Installed, runtime.GOOS, want)
 	}
 }
 
@@ -344,5 +348,166 @@ func TestEndpointBaseIPv6(t *testing.T) {
 	models := BuildCustomModelsList(cfg)
 	if len(models) != 1 || models[0].ModelName != "gemini-api://http://[::1]:24180/models/ipv6-model" {
 		t.Fatalf("BuildCustomModelsList IPv6 = %+v", models)
+	}
+}
+
+func TestParseAgyVersion(t *testing.T) {
+	cases := []struct {
+		in                  string
+		major, minor, patch int
+		ok                  bool
+	}{
+		{"1.5.30\n", 1, 5, 30, true},
+		{"v1.5.29", 1, 5, 29, true},
+		{"1.6.0-rc.1", 1, 6, 0, true},
+		{"garbage", 0, 0, 0, false},
+		{"", 0, 0, 0, false},
+	}
+	for _, tc := range cases {
+		major, minor, patch, ok := parseAgyVersion(tc.in)
+		if ok != tc.ok || major != tc.major || minor != tc.minor || patch != tc.patch {
+			t.Errorf("parseAgyVersion(%q) = (%d,%d,%d,%v), want (%d,%d,%d,%v)",
+				tc.in, major, minor, patch, ok, tc.major, tc.minor, tc.patch, tc.ok)
+		}
+	}
+}
+
+// TestApplySyncWritesLabelKeyedMapForNewCLI covers agy >= 1.5.30, which
+// replaced the customModels array with a label-keyed object. Legacy array
+// entries from the same gateway are dropped and foreign entries migrated.
+func TestApplySyncWritesLabelKeyedMapForNewCLI(t *testing.T) {
+	_, cfg := isolateSyncEnv(t)
+	probeCustomModelsShape = func() (customModelsShape, bool) { return customModelsMap, true }
+	settingsPath := cfg.Antigravity.SettingsPath
+	endpoint := EndpointBase(cfg)
+	initial := `{
+  "model": "user-model",
+  "customModelsConfig": {
+    "customModels": [
+      {"label": "foreign", "modelName": "gemini-api://http://127.0.0.1:9/models/foreign"},
+      {"label": "stale", "modelName": "gemini-api://` + endpoint + `/models/stale"}
+    ]
+  }
+}`
+	if err := os.WriteFile(settingsPath, []byte(initial), 0o600); err != nil {
+		t.Fatalf("write initial settings: %v", err)
+	}
+	addModel(&cfg, "one")
+	addModel(&cfg, "two")
+
+	if err := applyCLISettings(cfg); err != nil {
+		t.Fatalf("applyCLISettings: %v", err)
+	}
+
+	raw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatalf("read settings: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal settings: %v", err)
+	}
+	if doc["model"] != "user-model" {
+		t.Fatalf("user model setting was clobbered: %+v", doc)
+	}
+	cmc, _ := doc["customModelsConfig"].(map[string]any)
+	models, ok := cmc["customModels"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected customModels to be a label-keyed object, got %#v", cmc["customModels"])
+	}
+	if len(models) != 3 {
+		t.Fatalf("expected 2 gateway models plus 1 foreign entry, got %#v", models)
+	}
+	if _, ok := models["stale"]; ok {
+		t.Fatalf("legacy gateway entry was not removed: %#v", models)
+	}
+	if _, ok := models["foreign"]; !ok {
+		t.Fatalf("foreign entry was not preserved: %#v", models)
+	}
+	for _, label := range []string{"one model", "two model"} {
+		entry, ok := models[label].(map[string]any)
+		if !ok || entry["label"] != label {
+			t.Fatalf("missing gateway entry %q: %#v", label, models)
+		}
+	}
+
+	st := GetSyncStatus(cfg)
+	if len(st.SyncedKeys) != 2 || len(st.PendingKeys) != 0 {
+		t.Fatalf("expected map-shaped entries to be detected as synced, got %+v", st)
+	}
+
+	if _, err := RemoveSync(cfg); err != nil {
+		t.Fatalf("RemoveSync: %v", err)
+	}
+	raw, _ = os.ReadFile(settingsPath)
+	var doc2 map[string]any
+	_ = json.Unmarshal(raw, &doc2)
+	cmc2, _ := doc2["customModelsConfig"].(map[string]any)
+	models2, _ := cmc2["customModels"].(map[string]any)
+	if len(models2) != 1 {
+		t.Fatalf("expected only the foreign entry to remain, got %#v", models2)
+	}
+	if _, ok := models2["foreign"]; !ok {
+		t.Fatalf("foreign entry was removed: %#v", models2)
+	}
+}
+
+// TestApplySyncReplacesOwnedMapEntries verifies an existing map is updated in
+// place without dropping foreign keys.
+func TestApplySyncReplacesOwnedMapEntries(t *testing.T) {
+	_, cfg := isolateSyncEnv(t)
+	probeCustomModelsShape = func() (customModelsShape, bool) { return customModelsMap, true }
+	settingsPath := cfg.Antigravity.SettingsPath
+	endpoint := EndpointBase(cfg)
+	initial := `{
+  "customModelsConfig": {
+    "customModels": {
+      "foreign": {"label": "foreign", "modelName": "gemini-api://http://127.0.0.1:9/models/foreign"},
+      "one model": {"label": "one model", "modelName": "gemini-api://` + endpoint + `/models/old"}
+    }
+  }
+}`
+	if err := os.WriteFile(settingsPath, []byte(initial), 0o600); err != nil {
+		t.Fatalf("write initial settings: %v", err)
+	}
+	addModel(&cfg, "one")
+
+	if err := applyCLISettings(cfg); err != nil {
+		t.Fatalf("applyCLISettings: %v", err)
+	}
+	raw, _ := os.ReadFile(settingsPath)
+	var doc map[string]any
+	_ = json.Unmarshal(raw, &doc)
+	cmc, _ := doc["customModelsConfig"].(map[string]any)
+	models, _ := cmc["customModels"].(map[string]any)
+	if len(models) != 2 {
+		t.Fatalf("expected foreign + refreshed gateway entry, got %#v", models)
+	}
+	entry, _ := models["one model"].(map[string]any)
+	if entry["modelName"] != "gemini-api://"+endpoint+"/models/one-model" {
+		t.Fatalf("gateway entry was not refreshed: %#v", entry)
+	}
+}
+
+// TestCustomModelsShapeFallsBackToExistingMap keeps a map-shaped file when
+// the CLI cannot be probed.
+func TestCustomModelsShapeFallsBackToExistingMap(t *testing.T) {
+	_, cfg := isolateSyncEnv(t)
+	probeCustomModelsShape = func() (customModelsShape, bool) { return customModelsArray, false }
+	settingsPath := cfg.Antigravity.SettingsPath
+	initial := `{"customModelsConfig": {"customModels": {"keep": {"label": "keep", "modelName": "gemini-api://http://127.0.0.1:9/models/keep"}}}}`
+	if err := os.WriteFile(settingsPath, []byte(initial), 0o600); err != nil {
+		t.Fatalf("write initial settings: %v", err)
+	}
+	addModel(&cfg, "one")
+	if err := applyCLISettings(cfg); err != nil {
+		t.Fatalf("applyCLISettings: %v", err)
+	}
+	raw, _ := os.ReadFile(settingsPath)
+	var doc map[string]any
+	_ = json.Unmarshal(raw, &doc)
+	cmc, _ := doc["customModelsConfig"].(map[string]any)
+	if _, ok := cmc["customModels"].(map[string]any); !ok {
+		t.Fatalf("existing map shape was not preserved: %#v", cmc["customModels"])
 	}
 }

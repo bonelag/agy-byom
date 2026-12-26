@@ -16,6 +16,12 @@ desktop.ini
 .vscode/
 .idea/
 
+# Local secrets (API keys, registry tokens). Never commit these; share a
+# template as .env.example instead.
+.env
+.env.*
+!.env.example
+
 # Runtime backups, temp files, local vaults
 *.bak
 *.tmp
@@ -24,3 +30,4 @@ config.json
 metrics.json
 env.sh
 launch-antigravity.cmd
+cmd/agy-byom/rsrc_windows_*.syso

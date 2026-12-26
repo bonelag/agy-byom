@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -13,6 +15,7 @@ const responsesSignaturePrefix = "agy-openai-reasoning-v1:"
 
 // ResponsesRequest models an OpenAI Responses API (/v1/responses) request.
 type ResponsesRequest struct {
+	ServiceTier       string              `json:"service_tier,omitempty"`
 	Model             string              `json:"model"`
 	Instructions      string              `json:"instructions,omitempty"`
 	Input             []any               `json:"input"`
@@ -69,6 +72,7 @@ type ResponsesFunctionOutputItem struct {
 }
 
 type ResponsesObject struct {
+	ServiceTier       string                   `json:"service_tier,omitempty"`
 	ID                string                   `json:"id"`
 	Model             string                   `json:"model"`
 	Status            string                   `json:"status"`
@@ -114,7 +118,8 @@ type ResponsesUsage struct {
 }
 
 type ResponsesInputTokensDetail struct {
-	CachedTokens int `json:"cached_tokens"`
+	CachedTokens     int `json:"cached_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
 }
 
 type ResponsesOutputTokensDetail struct {
@@ -141,6 +146,29 @@ type responsesReplaySig struct {
 	Prefix []json.RawMessage `json:"prefix,omitempty"`
 }
 
+var gptGeneration = regexp.MustCompile(`^gpt-([1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?(?:-[a-z0-9]+)*$`)
+
+// Starting with GPT-6.2, instructions follow input outside the cacheable prefix.
+// Keep pre-release 6.2 aliases on their original dialect.
+func usesDeveloperPrefix(model string) bool {
+	v := gptGeneration.FindStringSubmatch(model)
+	if v == nil {
+		return false
+	}
+	major, err := strconv.Atoi(v[1])
+	if err != nil {
+		return false
+	}
+	if major != 6 {
+		return major > 6
+	}
+	minor, err := strconv.Atoi(v[2])
+	if err != nil {
+		return false
+	}
+	return minor > 2 || (minor == 2 && !strings.HasSuffix(model, "-preview"))
+}
+
 // GeminiToResponses translates a Gemini GenerateContentRequest into an OpenAI
 // Responses API (/v1/responses) request.
 func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesRequest, error) {
@@ -158,13 +186,10 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 		Store:  &storeFalse,
 		Stream: opts.Stream,
 	}
-	if opts.CodexBackend {
-		// The Codex backend only accepts streaming requests; unary callers
-		// collect the SSE stream (CollectResponsesSSE).
+	if opts.Subscription || opts.CodexBackend {
+		// Both ChatGPT HTTP dialects require stream=true even for unary callers.
 		out.Stream = true
-	}
-
-	if !opts.Subscription && !opts.CodexBackend {
+	} else {
 		out.MaxOutputTokens = resolveMaxOutputTokens(req, opts.TranslateOptions)
 	}
 
@@ -186,8 +211,7 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 	if len(systemTexts) > 0 {
 		joined := strings.Join(systemTexts, "\n\n")
 		switch {
-		case opts.CodexBackend && opts.PromptCache && !opts.SkipCache &&
-			(opts.Model.ID == "gpt-6.2-astra" || opts.Model.ID == "gpt-6.2-sol"):
+		case opts.CodexBackend && opts.PromptCache && !opts.SkipCache && usesDeveloperPrefix(opts.Model.ID):
 			developerPrefix = joined
 		case opts.CodexBackend:
 			out.Instructions = joined
@@ -913,8 +937,7 @@ func StreamResponsesToGemini(src io.Reader, modelLabel string, officialOpenAI bo
 	return usage, nil
 }
 
-// CollectResponsesSSE drains a Codex-backend SSE stream (which is mandatory
-// even for logically-unary requests) into a single ResponsesObject. It prefers
+// CollectResponsesSSE drains the subscription stream for unary callers. It prefers
 // the response.completed/incomplete payload; when the stream only produced
 // text deltas it synthesizes a completed message from them.
 func CollectResponsesSSE(src io.Reader) (*ResponsesObject, error) {
@@ -1005,15 +1028,17 @@ func extractResponsesUsage(resp *ResponsesObject) UsageSnapshot {
 		return u
 	}
 	u.ResponseID = resp.ID
+	u.ActualTier = strings.TrimSpace(resp.ServiceTier)
 	u.StopReason = resp.Status
 	if resp.Usage != nil {
-		u.InputTokens = resp.Usage.InputTokens
+		u.InputTokens = max(0, resp.Usage.InputTokens)
 		u.OutputTokens = resp.Usage.OutputTokens
-		if resp.Usage.InputTokensDetails != nil {
-			u.CacheReadTokens = resp.Usage.InputTokensDetails.CachedTokens
-			if u.InputTokens >= u.CacheReadTokens {
-				u.InputTokens -= u.CacheReadTokens
-			}
+		if details := resp.Usage.InputTokensDetails; details != nil {
+			// Reads and writes are disjoint. Bound each by the remaining input.
+			u.CacheReadTokens = min(max(0, details.CachedTokens), u.InputTokens)
+			u.InputTokens -= u.CacheReadTokens
+			u.CacheCreationToken = min(max(0, details.CacheWriteTokens), u.InputTokens)
+			u.InputTokens -= u.CacheCreationToken
 		}
 		if resp.Usage.OutputTokensDetails != nil {
 			u.ThoughtTokens = resp.Usage.OutputTokensDetails.ReasoningTokens

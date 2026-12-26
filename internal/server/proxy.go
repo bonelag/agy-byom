@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -62,6 +63,8 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 		s.handleGeminiUpstreamPassthrough(w, r, rawBody)
 		return
 	}
+	// Intentional invariant (2c2c4eb): unmapped native gemini-* models with the local
+	// BYOM key must 404 before subagent/tier/default routing; see TestHandleGeminiProxyDoesNotFallbackNativeModelWithLocalKey.
 	if shouldRejectUnmappedNativeGeminiWithIndex(r, index, requestedModel) {
 		writeGeminiError(w, http.StatusNotFound, fmt.Sprintf("unmapped Gemini model %q cannot be routed with the local BYOM credential; choose a configured BYOM model or provide a real Google credential", requestedModel))
 		return
@@ -197,17 +200,17 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 				approxIn = protocol.ExtractRequestSignals(attemptReq).ApproxInputTokens
 			}
 		}
-		var actualEffort string
+		var attempt upstreamAttempt
 		if callErr == nil {
 			switch target.Provider.API {
 			case "openai-compatible":
-				statusCode, ttftMs, usage, callErr = s.executeOpenAITarget(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &actualEffort, approxIn)
+				statusCode, ttftMs, usage, callErr = s.executeOpenAITarget(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &attempt.effort, approxIn)
 			case "openai-responses":
-				statusCode, ttftMs, usage, accountID, callErr = s.executeResponsesTargetWithEffort(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &actualEffort, approxIn)
+				statusCode, ttftMs, usage, accountID, callErr = s.executeResponsesAttempt(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &attempt, approxIn)
 			case "kiro":
-				statusCode, ttftMs, usage, callErr = s.executeKiroTarget(r.Context(), w, attemptReq, target, isStream, wantSSE, &actualEffort, approxIn)
+				statusCode, ttftMs, usage, callErr = s.executeKiroTarget(r.Context(), w, attemptReq, target, isStream, wantSSE, &attempt.effort, approxIn)
 			default:
-				statusCode, ttftMs, usage, callErr = s.executeAnthropicTarget(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &actualEffort, approxIn)
+				statusCode, ttftMs, usage, callErr = s.executeAnthropicTarget(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &attempt.effort, approxIn)
 			}
 		}
 		latencyMs := time.Since(start).Milliseconds()
@@ -228,7 +231,9 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 					ModelRef:          target.Ref,
 					RouteReason:       routeReason,
 					SubagentMode:      subagentMode,
-					Effort:            actualEffort,
+					Effort:            attempt.effort,
+					RequestedTier:     attempt.requestedTier,
+					ActualTier:        usage.ActualTier,
 					Stream:            isStream,
 					FallbackUsed:      fallbackUsed,
 					StatusCode:        statusCode,
@@ -298,7 +303,9 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 				ModelRef:       target.Ref,
 				RouteReason:    routeReason,
 				SubagentMode:   subagentMode,
-				Effort:         actualEffort,
+				Effort:         attempt.effort,
+				RequestedTier:  attempt.requestedTier,
+				ActualTier:     usage.ActualTier,
 				Stream:         isStream,
 				FallbackUsed:   fallbackUsed,
 				StatusCode:     recordedStatus,
@@ -873,6 +880,15 @@ func (s *Server) executeOpenAITarget(
 	})
 }
 
+// Subscription credentials belong to the account's endpoint, not the last
+// provider URL saved by the model picker.
+func (s *Server) subscriptionResponsesURL(mode string) string {
+	if mode == auth.AuthModeCodex {
+		return s.siwc.CodexResponsesURL()
+	}
+	return strings.TrimRight(s.siwc.ResourceURL(), "/") + "/responses"
+}
+
 func buildOpenAIResponsesURL(baseURL string) string {
 	b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if strings.HasSuffix(b, "/responses") {
@@ -918,6 +934,11 @@ func shouldClampResponsesEffort(reason string) bool {
 	}
 }
 
+type upstreamAttempt struct {
+	effort        string
+	requestedTier string
+}
+
 func (s *Server) executeResponsesTarget(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -928,12 +949,12 @@ func (s *Server) executeResponsesTarget(
 	wantSSE bool,
 	approxTokens ...int,
 ) (int, int64, protocol.UsageSnapshot, string, string, error) {
-	var actualEffort string
-	status, ttft, usage, accountID, err := s.executeResponsesTargetWithEffort(ctx, w, cfg, gReq, target, isStream, wantSSE, &actualEffort, approxTokens...)
-	return status, ttft, usage, accountID, actualEffort, err
+	var attempt upstreamAttempt
+	status, ttft, usage, accountID, err := s.executeResponsesAttempt(ctx, w, cfg, gReq, target, isStream, wantSSE, &attempt, approxTokens...)
+	return status, ttft, usage, accountID, attempt.effort, err
 }
 
-func (s *Server) executeResponsesTargetWithEffort(
+func (s *Server) executeResponsesAttempt(
 	ctx context.Context,
 	w http.ResponseWriter,
 	cfg config.Config,
@@ -941,7 +962,7 @@ func (s *Server) executeResponsesTargetWithEffort(
 	target router.ResolvedTarget,
 	isStream bool,
 	wantSSE bool,
-	actualEffort *string,
+	meta *upstreamAttempt,
 	approxTokens ...int,
 ) (int, int64, protocol.UsageSnapshot, string, error) {
 	var approxInputTokens int
@@ -949,7 +970,7 @@ func (s *Server) executeResponsesTargetWithEffort(
 		approxInputTokens = approxTokens[0]
 	}
 	if target.Provider.AuthType != "chatgpt-oauth" {
-		status, ttft, usage, err := s.executeResponsesOnce(ctx, w, cfg, gReq, target, isStream, wantSSE, auth.TokenInfo{}, false, approxInputTokens, actualEffort)
+		status, ttft, usage, err := s.executeResponsesOnce(ctx, w, cfg, gReq, target, isStream, wantSSE, auth.TokenInfo{}, false, approxInputTokens, meta)
 		return status, ttft, usage, "", err
 	}
 
@@ -977,7 +998,7 @@ func (s *Server) executeResponsesTargetWithEffort(
 			}
 			return http.StatusUnauthorized, 0, protocol.UsageSnapshot{}, "", terr
 		}
-		status, ttft, usage, err := s.executeResponsesOnce(ctx, w, cfg, gReq, target, isStream, wantSSE, ti, true, approxInputTokens, actualEffort)
+		status, ttft, usage, err := s.executeResponsesOnce(ctx, w, cfg, gReq, target, isStream, wantSSE, ti, true, approxInputTokens, meta)
 		if err == nil {
 			s.siwc.MarkAccountSuccess(ti.Account.ID, target.Model.ID)
 			return status, ttft, usage, ti.Account.ID, nil
@@ -1020,6 +1041,14 @@ type accountUpstreamFailure struct {
 func (e *accountUpstreamFailure) Error() string { return e.Err.Error() }
 func (e *accountUpstreamFailure) Unwrap() error { return e.Err }
 
+// Only ChatGPT subscription GPTs can opt into priority processing.
+func chatGPTTier(p config.ProviderConfig, model string) string {
+	if p.FastMode && p.AuthType == "chatgpt-oauth" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "gpt-") {
+		return "priority"
+	}
+	return ""
+}
+
 // executeResponsesOnce performs ONE upstream attempt for a resolved token.
 // For subscription accounts ti is the selected pool account; for plain
 // openai-responses providers ti is zero and isSIWC is false.
@@ -1034,8 +1063,11 @@ func (s *Server) executeResponsesOnce(
 	ti auth.TokenInfo,
 	isSIWC bool,
 	approxInputTokens int,
-	actualEffort *string,
+	meta *upstreamAttempt,
 ) (int, int64, protocol.UsageSnapshot, error) {
+	if meta != nil {
+		*meta = upstreamAttempt{}
+	}
 	baseURL, err := config.ExpandProviderURL(target.Provider.BaseURL, target.Provider.AccountID)
 	if err != nil {
 		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
@@ -1078,12 +1110,10 @@ func (s *Server) executeResponsesOnce(
 	if err != nil {
 		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
 	}
-	if actualEffort != nil {
-		*actualEffort = ""
-		if rReq.Reasoning != nil {
-			*actualEffort = strings.ToLower(strings.TrimSpace(rReq.Reasoning.Effort))
-		}
+	if meta != nil && rReq.Reasoning != nil {
+		meta.effort = strings.ToLower(strings.TrimSpace(rReq.Reasoning.Effort))
 	}
+	rReq.ServiceTier = chatGPTTier(prov, target.Model.ID)
 	payload, err := json.Marshal(rReq)
 	if err != nil {
 		return http.StatusInternalServerError, 0, protocol.UsageSnapshot{}, err
@@ -1093,14 +1123,18 @@ func (s *Server) executeResponsesOnce(
 	if isSIWC {
 		prov.AuthType = "bearer"
 		prov.APIKey = config.NewSecret(siwcToken)
-		if isCodex {
-			endpoint = s.siwc.CodexResponsesURL()
-		} else {
-			// The resource URL embeds the version prefix already (…/v1).
-			endpoint = strings.TrimRight(s.siwc.ResourceURL(), "/") + "/responses"
-		}
+		endpoint = s.subscriptionResponsesURL(ti.AuthMode)
 	} else if prov.AuthType == "" {
 		prov.AuthType = "bearer"
+	}
+
+	toolCtx := protocol.NewToolResponseContext(gReq)
+	// ChatGPT uses the session-id header for affinity, independently of the
+	// accounting key in the body. Never send a local session ID or path.
+	sessionID := promptCacheKey
+	if isSIWC && toolCtx.SessionScope != "" {
+		digest := sha256.Sum256([]byte(promptCacheKey + "\x00" + toolCtx.SessionScope))
+		sessionID = "agy-byom-" + hex.EncodeToString(digest[:16])
 	}
 
 	reqStart := time.Now()
@@ -1119,14 +1153,20 @@ func (s *Server) executeResponsesOnce(
 			return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
-		if isStream || isCodex {
+		if rReq.Stream {
 			httpReq.Header.Set("Accept", "text/event-stream")
 		}
+		if isSIWC && rReq.PromptCacheKey != "" {
+			httpReq.Header.Set("session-id", sessionID)
+		}
 		if isCodex {
-			auth.ApplyCodexHeaders(httpReq, codexAccountID, promptCacheKey)
+			auth.ApplyCodexHeaders(httpReq, codexAccountID, sessionID)
 		}
 		applyProviderAuth(httpReq, prov)
 
+		if meta != nil {
+			meta.requestedTier = rReq.ServiceTier
+		}
 		resp, reqErr = s.httpClient.Do(httpReq)
 		// A subscription token can be revoked server-side before its stated
 		// expiry: force one refresh-token exchange and retry a single time.
@@ -1190,21 +1230,26 @@ func (s *Server) executeResponsesOnce(
 	if !isStream {
 		ttft := time.Since(reqStart).Milliseconds()
 		var rResp *protocol.ResponsesObject
-		if isCodex {
-			// The Codex backend always streams, even for unary callers.
-			collected, cerr := protocol.CollectResponsesSSE(resp.Body)
+		// SIWC may omit Content-Type for SSE or return a JSON object after refresh.
+		body := bufio.NewReader(resp.Body)
+		first, err := body.Peek(1)
+		if err != nil {
+			return http.StatusBadGateway, ttft, protocol.UsageSnapshot{}, fmt.Errorf("read responses payload: %w", err)
+		}
+		if rReq.Stream && first[0] != '{' {
+			collected, cerr := protocol.CollectResponsesSSE(body)
 			if cerr != nil {
-				return http.StatusBadGateway, ttft, protocol.UsageSnapshot{}, fmt.Errorf("collect codex responses stream: %w", cerr)
+				return http.StatusBadGateway, ttft, protocol.UsageSnapshot{}, fmt.Errorf("collect responses stream: %w", cerr)
 			}
 			rResp = collected
 		} else {
 			var obj protocol.ResponsesObject
-			if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&obj); err != nil {
+			if err := json.NewDecoder(io.LimitReader(body, 32<<20)).Decode(&obj); err != nil {
 				return http.StatusBadGateway, ttft, protocol.UsageSnapshot{}, fmt.Errorf("decode responses unary payload: %w", err)
 			}
 			rResp = &obj
 		}
-		gResp, usage, cerr := protocol.ResponsesUnaryToGemini(rResp, target.Ref, officialOpenAI, protocol.NewToolResponseContext(gReq))
+		gResp, usage, cerr := protocol.ResponsesUnaryToGemini(rResp, target.Ref, officialOpenAI, toolCtx)
 		if cerr != nil {
 			return http.StatusBadGateway, ttft, usage, cerr
 		}
@@ -1222,7 +1267,7 @@ func (s *Server) executeResponsesOnce(
 		w.Header().Set("X-BYOM-Account", ti.Account.ID)
 	}
 	status, ttft, usage, err := s.writeGeminiStreamResponse(w, reqStart, wantSSE, target, func(emit func(*protocol.GeminiResponse) error) (protocol.UsageSnapshot, error) {
-		return protocol.StreamResponsesToGemini(resp.Body, target.Ref, officialOpenAI, emit, protocol.NewToolResponseContext(gReq))
+		return protocol.StreamResponsesToGemini(resp.Body, target.Ref, officialOpenAI, emit, toolCtx)
 	})
 	return status, ttft, usage, err
 }

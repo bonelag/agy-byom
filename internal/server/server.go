@@ -24,13 +24,14 @@ import (
 )
 
 type Server struct {
-	store      *config.Store
-	guard      *router.Guard
-	telemetry  *telemetry.Store
-	cloudCode  *cloudCodeClient
-	siwc       *auth.SIWCManager
-	kiroSignIn *auth.KiroSignIn
-	kiroUsage  struct {
+	store          *config.Store
+	guard          *router.Guard
+	telemetry      *telemetry.Store
+	cloudCode      *cloudCodeClient
+	catalogFetches catalogFetchLog
+	siwc           *auth.SIWCManager
+	kiroSignIn     *auth.KiroSignIn
+	kiroUsage      struct {
 		sync.Mutex
 		at   time.Time
 		acct auth.KiroAccount
@@ -123,6 +124,11 @@ func New(store *config.Store, tel *telemetry.Store) *Server {
 	accountsPath := auth.DefaultChatGPTAccountsPath(filepath.Dir(store.Path()))
 	s.siwc = auth.NewSIWCManager(accountsPath, s.httpClient)
 	auth.SetKiroTransport(s.httpClient.Transport)
+	if updateCheckAutoStartEnabled() {
+		// Follow newer Codex CLI releases so ChatGPT keeps offering new models
+		// (#63); tests stay on the compiled-in version.
+		auth.EnableCodexVersionLookup(s.httpClient.Transport)
+	}
 	auth.SetKiroAccountPath(filepath.Join(filepath.Dir(store.Path()), "kiro", "kiro-auth-token.json"))
 	s.kiroSignIn = auth.NewKiroSignIn()
 
@@ -233,6 +239,7 @@ func (s *Server) registerRoutes() {
 
 	// Admin REST API (Host + Origin + Sec-Fetch-Site + method-protected)
 	s.mux.HandleFunc("/api/v1/overview", s.protectAdminAPI(requireMethod(http.MethodGet, s.handleOverview)))
+	s.mux.HandleFunc("/api/v1/catalog/fetches", s.protectAdminAPI(requireMethod(http.MethodGet, s.handleCatalogFetches)))
 	s.mux.HandleFunc("/api/v1/presets", s.protectAdminAPI(requireMethod(http.MethodGet, func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "presets": config.ProviderPresets()})
 	})))

@@ -1,0 +1,20 @@
+{
+  "name": "agy-byom",
+  "version": "0.0.0-dev",
+  "description": "Installer for agy-byom, the BYOM/BYOK plugin for Google Antigravity with a local gateway: npx agy-byom install",
+  "license": "MIT",
+  "author": "minhdevtry",
+  "homepage": "https://github.com/minhdevtry/agy-byom#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/minhdevtry/agy-byom.git",
+    "directory": "packages/npm/agy-byom"
+  },
+  "bugs": "https://github.com/minhdevtry/agy-byom/issues",
+  "keywords": ["antigravity", "agy", "byom", "byok", "gemini", "llm-gateway", "model-picker", "openrouter", "ollama"],
+  "bin": { "agy-byom": "bin/agy-byom.js" },
+  "files": ["bin/", "lib/", "README.md"],
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test test/install.test.js test/path.test.js" },
+  "type": "commonjs"
+}

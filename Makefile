@@ -16,6 +16,7 @@ test: sync-plugin
 
 # Fast pre-commit gate: formatting, plugin sync, vet, JS/shell syntax.
 check:
+	@if ls *.ps1 >/dev/null 2>&1; then echo "error: .ps1 files are not allowed in repo root"; ls *.ps1; exit 1; fi
 	@out=$$(gofmt -l .); if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
 	node scripts/build_studio.mjs --check
 	diff -ru --exclude=src plugin internal/plugin/dist
@@ -26,6 +27,8 @@ check:
 	node --test tests/studio_autostart_test.mjs
 	bash -n install.sh get.sh
 	bash tests/get_checksum_test.sh
+	for f in packages/npm/agy-byom/bin/*.js packages/npm/agy-byom/lib/*.js; do node --check $$f || exit 1; done
+	cd packages/npm/agy-byom && npm test
 
 setup:
 	bash ./install.sh
@@ -52,7 +55,9 @@ cross: sync-plugin
 	GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="$(LDFLAGS)" -o $(DIST_DIR)/$(BINARY)-linux-arm64   ./cmd/agy-byom
 	GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="$(LDFLAGS)" -o $(DIST_DIR)/$(BINARY)-darwin-arm64  ./cmd/agy-byom
 	GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="$(LDFLAGS)" -o $(DIST_DIR)/$(BINARY)-darwin-amd64  ./cmd/agy-byom
+	bash scripts/build_winres.sh
 	GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$(LDFLAGS)" -o $(DIST_DIR)/$(BINARY)-windows-amd64.exe ./cmd/agy-byom
+	rm -f cmd/agy-byom/rsrc_windows_amd64.syso
 	cd $(DIST_DIR) && { \
 		if command -v sha256sum >/dev/null 2>&1; then \
 			sha256sum $(BINARY)-* > SHA256SUMS.txt; \
@@ -65,4 +70,4 @@ cross: sync-plugin
 	@ls -lh $(DIST_DIR)
 
 clean:
-	rm -rf $(BINARY) $(DIST_DIR)
+	rm -rf $(BINARY) $(DIST_DIR) cmd/agy-byom/rsrc_windows_*.syso

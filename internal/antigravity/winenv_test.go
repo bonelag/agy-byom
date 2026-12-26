@@ -3,177 +3,331 @@ package antigravity
 import (
 	"errors"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
+
+	"agy-byom/internal/config"
 )
 
-func TestWindowsUserEnvInstallPreservesCustomAPIKeyAndCleansUp(t *testing.T) {
-	store := newMemWindowsEnvStore()
-	t.Cleanup(setWindowsEnvStoreForTest(store))
+const testBase = "http://127.0.0.1:24180"
 
-	changed, err := installWindowsUserEnv("http://127.0.0.1:24180")
+func TestPlanWinEnvInstall(t *testing.T) {
+	t.Run("fresh machine gets every variable and the owner mark", func(t *testing.T) {
+		changes, kept := planWinEnvInstall(map[string]string{}, map[string]string{}, testBase)
+		want := []winEnvChange{
+			{"CLOUD_CODE_URL", testBase}, {"GOOGLE_GEMINI_BASE_URL", testBase}, {"AICODE_ENDPOINT_URL", testBase},
+			{"GEMINI_API_KEY", winEnvLocalKey}, {winEnvOwnerVar, testBase},
+		}
+		if !reflect.DeepEqual(changes, want) || kept != nil {
+			t.Fatalf("changes=%v kept=%v", changes, kept)
+		}
+	})
+	t.Run("already in place writes nothing", func(t *testing.T) {
+		user := map[string]string{"CLOUD_CODE_URL": testBase, "GOOGLE_GEMINI_BASE_URL": testBase, "AICODE_ENDPOINT_URL": testBase,
+			"GEMINI_API_KEY": winEnvLocalKey, winEnvOwnerVar: testBase}
+		if changes, kept := planWinEnvInstall(user, nil, testBase); len(changes) != 0 || kept != nil {
+			t.Fatalf("changes=%v kept=%v", changes, kept)
+		}
+	})
+	t.Run("port change moves only what agy-byom wrote", func(t *testing.T) {
+		old := "http://127.0.0.1:24999"
+		user := map[string]string{"CLOUD_CODE_URL": old, "GOOGLE_GEMINI_BASE_URL": "http://127.0.0.1:24181", "AICODE_ENDPOINT_URL": old,
+			"GEMINI_API_KEY": winEnvLocalKey, winEnvOwnerVar: old}
+		changes, kept := planWinEnvInstall(user, nil, testBase)
+		want := []winEnvChange{{"CLOUD_CODE_URL", testBase}, {"AICODE_ENDPOINT_URL", testBase}, {winEnvOwnerVar, testBase}}
+		if !reflect.DeepEqual(changes, want) || !reflect.DeepEqual(kept, []string{"GOOGLE_GEMINI_BASE_URL"}) {
+			t.Fatalf("changes=%v kept=%v", changes, kept)
+		}
+	})
+	t.Run("the user's own values and keys are kept", func(t *testing.T) {
+		user := map[string]string{"CLOUD_CODE_URL": "http://127.0.0.1:24181", "GOOGLE_API_KEY": "real"}
+		machine := map[string]string{"AICODE_ENDPOINT_URL": "http://proxy"}
+		changes, kept := planWinEnvInstall(user, machine, testBase)
+		want := []winEnvChange{{"GOOGLE_GEMINI_BASE_URL", testBase}, {winEnvOwnerVar, testBase}}
+		if !reflect.DeepEqual(changes, want) || !reflect.DeepEqual(kept, []string{"CLOUD_CODE_URL", "AICODE_ENDPOINT_URL"}) {
+			t.Fatalf("changes=%v kept=%v", changes, kept)
+		}
+	})
+}
+
+func TestPlanWinEnvRemoveTakesOnlyOwnValues(t *testing.T) {
+	user := map[string]string{"CLOUD_CODE_URL": testBase, "GOOGLE_GEMINI_BASE_URL": "http://127.0.0.1:24181", "AICODE_ENDPOINT_URL": testBase,
+		"GEMINI_API_KEY": winEnvLocalKey, "GOOGLE_API_KEY": "real", winEnvOwnerVar: testBase}
+	got := planWinEnvRemove(user, "")
+	want := []winEnvChange{{Name: "CLOUD_CODE_URL"}, {Name: "AICODE_ENDPOINT_URL"}, {Name: "GEMINI_API_KEY"}, {Name: winEnvOwnerVar}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if got := planWinEnvRemove(map[string]string{"CLOUD_CODE_URL": "http://mine"}, ""); len(got) != 0 {
+		t.Fatalf("nothing of agy-byom's to remove, got %v", got)
+	}
+}
+
+func TestAppendPathEntry(t *testing.T) {
+	cases := []struct {
+		name      string
+		cur       string
+		dir       string
+		wantNext  string
+		wantAdded bool
+	}{
+		{"empty path", "", `C:\Users\me\bin`, `C:\Users\me\bin`, true},
+		{"only semicolons", ";;;", `C:\Users\me\bin`, `C:\Users\me\bin`, true},
+		{"append to existing", `C:\a;C:\b`, `C:\Users\me\bin`, `C:\a;C:\b;C:\Users\me\bin`, true},
+		{"no duplicate semicolon on trailing", `C:\a;C:\b;`, `C:\Users\me\bin`, `C:\a;C:\b;C:\Users\me\bin`, true},
+		{"case-insensitive match", `C:\a;c:\users\me\bin`, `C:\Users\me\bin`, `C:\a;c:\users\me\bin`, false},
+		{"trailing slash match", `C:\a;C:\Users\me\bin\`, `C:\Users\me\bin`, `C:\a;C:\Users\me\bin\`, false},
+		{"empty dir is no-op", `C:\a`, "", `C:\a`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, added := appendPathEntry(tc.cur, tc.dir)
+			if added != tc.wantAdded || got != tc.wantNext {
+				t.Fatalf("appendPathEntry(%q, %q) = (%q, %v), want (%q, %v)", tc.cur, tc.dir, got, added, tc.wantNext, tc.wantAdded)
+			}
+		})
+	}
+}
+
+func TestEnsureWindowsUserPath(t *testing.T) {
+	user := map[string]string{"Path": `C:\Windows\System32`}
+	writes := fakeWinEnv(t, user)
+
+	added, err := EnsureWindowsUserPath(`C:\Users\me\.local\bin`)
 	if err != nil {
-		t.Fatalf("installWindowsUserEnv: %v", err)
+		t.Fatal(err)
 	}
-	if !changed || store.broadcasts != 1 {
-		t.Fatalf("expected changed=true, broadcasts=1; got changed=%v broadcasts=%d", changed, store.broadcasts)
+	if runtime.GOOS != "windows" {
+		if added || *writes != 0 {
+			t.Fatalf("non-Windows must be no-op: added=%v writes=%d", added, *writes)
+		}
+		return
 	}
-	for _, k := range winEnvURLKeys {
-		got, ok, _ := store.Get(k)
-		if !ok || got != "http://127.0.0.1:24180" {
-			t.Errorf("%s = %q (ok=%v), want gateway endpoint", k, got, ok)
+	if !added || *writes != 1 || user["Path"] != `C:\Windows\System32;C:\Users\me\.local\bin` {
+		t.Fatalf("first call: added=%v writes=%d Path=%q", added, *writes, user["Path"])
+	}
+	// Idempotent case-insensitive check.
+	added2, err := EnsureWindowsUserPath(`c:\users\me\.local\bin\`)
+	if err != nil || added2 || *writes != 1 {
+		t.Fatalf("second call must be no-op: added=%v writes=%d err=%v", added2, *writes, err)
+	}
+}
+
+func TestPlanWinEnvInstallWithBundle(t *testing.T) {
+	const bundle = `C:\Users\me\.config\agy-byom\certs\ca-bundle.pem`
+	t.Run("sets SSL_CERT_FILE and owner mark when unset", func(t *testing.T) {
+		changes, kept := planWinEnvInstallWithBundle(map[string]string{}, map[string]string{}, testBase, bundle)
+		want := []winEnvChange{
+			{"CLOUD_CODE_URL", testBase}, {"GOOGLE_GEMINI_BASE_URL", testBase}, {"AICODE_ENDPOINT_URL", testBase},
+			{"GEMINI_API_KEY", winEnvLocalKey}, {winEnvOwnerVar, testBase},
+			{winEnvSSLVar, bundle}, {winEnvSSLOwnerVar, bundle},
+		}
+		if !reflect.DeepEqual(changes, want) || kept != nil {
+			t.Fatalf("changes=%v kept=%v", changes, kept)
+		}
+	})
+	t.Run("preserves user override", func(t *testing.T) {
+		user := map[string]string{winEnvSSLVar: `C:\corp\ca.pem`}
+		changes, kept := planWinEnvInstallWithBundle(user, map[string]string{}, testBase, bundle)
+		for _, c := range changes {
+			if c.Name == winEnvSSLVar || c.Name == winEnvSSLOwnerVar {
+				t.Fatalf("must not overwrite user SSL_CERT_FILE: %v", changes)
+			}
+		}
+		if !reflect.DeepEqual(kept, []string{winEnvSSLVar}) {
+			t.Fatalf("kept=%v, want [%s]", kept, winEnvSSLVar)
+		}
+	})
+	t.Run("preserves machine override", func(t *testing.T) {
+		machine := map[string]string{winEnvSSLVar: `C:\corp\machine-ca.pem`}
+		_, kept := planWinEnvInstallWithBundle(map[string]string{}, machine, testBase, bundle)
+		if !reflect.DeepEqual(kept, []string{winEnvSSLVar}) {
+			t.Fatalf("kept=%v, want [%s]", kept, winEnvSSLVar)
+		}
+	})
+	t.Run("remove deletes only owned SSL_CERT_FILE", func(t *testing.T) {
+		owned := map[string]string{
+			winEnvSSLVar:      bundle,
+			winEnvSSLOwnerVar: bundle,
+		}
+		got := planWinEnvRemove(owned, "")
+		want := []winEnvChange{{Name: winEnvSSLVar}, {Name: winEnvSSLOwnerVar}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+
+		userChanged := map[string]string{
+			winEnvSSLVar:      `C:\corp\ca.pem`,
+			winEnvSSLOwnerVar: bundle,
+		}
+		got2 := planWinEnvRemove(userChanged, "")
+		want2 := []winEnvChange{{Name: winEnvSSLOwnerVar}}
+		if !reflect.DeepEqual(got2, want2) {
+			t.Fatalf("user-changed SSL_CERT_FILE must be kept: got %v, want %v", got2, want2)
+		}
+	})
+}
+
+func TestClaimWinEnvWithBundleAndOptOut(t *testing.T) {
+	const bundle = `C:\Users\me\.config\agy-byom\certs\ca-bundle.pem`
+	user := map[string]string{}
+	fakeWinEnv(t, user)
+
+	cfg := config.DefaultConfig()
+	release, err := claimWinEnvWithBundle(cfg, bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user[winEnvSSLVar] != bundle || user[winEnvSSLOwnerVar] != bundle {
+		t.Fatalf("expected SSL_CERT_FILE and owner var set: %v", user)
+	}
+	release()
+	if len(user) != 0 {
+		t.Fatalf("release must clean all owned vars: %v", user)
+	}
+
+	t.Setenv("AGY_BYOM_NO_USER_ENV", "1")
+	if _, err := claimWinEnvWithBundle(cfg, bundle); err != nil || len(user) != 0 {
+		t.Fatalf("opt-out must leave user env empty: %v %v", user, err)
+	}
+}
+
+func TestSyncWindowsUserEnvReturnsWriteError(t *testing.T) {
+	user := map[string]string{"CLOUD_CODE_URL": testBase, winEnvOwnerVar: testBase}
+	fakeWinEnv(t, user)
+	writeWinEnv = func([]winEnvChange) error { return errors.New("access denied") }
+
+	if _, err := syncWindowsUserEnv("", false); err == nil {
+		t.Fatal("expected write error to propagate")
+	}
+}
+
+// fakeWinEnv stands in for HKCU\Environment.
+func fakeWinEnv(t *testing.T, user map[string]string) *int {
+	t.Helper()
+	writes := 0
+	oldR, oldW := readWinEnv, writeWinEnv
+	t.Cleanup(func() { readWinEnv, writeWinEnv = oldR, oldW })
+	readWinEnv = func(machine bool, names []string) (map[string]string, error) {
+		out := map[string]string{}
+		if !machine {
+			for _, n := range names {
+				if v, ok := user[n]; ok {
+					out[n] = v
+				}
+			}
+		}
+		return out, nil
+	}
+	writeWinEnv = func(changes []winEnvChange) error {
+		writes++
+		for _, c := range changes {
+			if c.Value == "" {
+				delete(user, c.Name)
+			} else {
+				user[c.Name] = c.Value
+			}
+		}
+		return nil
+	}
+	return &writes
+}
+
+func TestSyncWindowsUserEnvRoundTrip(t *testing.T) {
+	user := map[string]string{"PATH": `C:\x`}
+	writes := fakeWinEnv(t, user)
+
+	if _, err := syncWindowsUserEnv(testBase, true); err != nil {
+		t.Fatal(err)
+	}
+	if !windowsUserEnvActive() || user["GEMINI_API_KEY"] != winEnvLocalKey {
+		t.Fatalf("after install: %v", user)
+	}
+	if _, err := syncWindowsUserEnv(testBase, true); err != nil || *writes != 1 {
+		t.Fatalf("a second sync must not write again: writes=%d err=%v", *writes, err)
+	}
+
+	t.Setenv("AGY_BYOM_NO_USER_ENV", "1")
+	if _, err := syncWindowsUserEnv(testBase, true); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(user, map[string]string{"PATH": `C:\x`}) || windowsUserEnvActive() {
+		t.Fatalf("opt-out must leave only the user's own variables: %v", user)
+	}
+	for n := range user {
+		if strings.HasPrefix(n, "AGY_BYOM") {
+			t.Fatalf("owner mark left behind: %v", user)
 		}
 	}
-	if key, ok, _ := store.Get("GEMINI_API_KEY"); !ok || key != winLocalAPIKey {
-		t.Errorf("expected local GEMINI_API_KEY")
+}
+
+func TestClaimWinEnvFollowsTheGatewayLifetime(t *testing.T) {
+	user := map[string]string{}
+	fakeWinEnv(t, user)
+
+	cfg := config.DefaultConfig()
+	cfg.Antigravity.UnlockOrchestrator = true
+	release, err := claimWinEnv(cfg)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !isWindowsUserEnvInstalled() {
-		t.Error("expected isWindowsUserEnvInstalled=true")
+	if user["CLOUD_CODE_URL"] != EndpointBase(cfg) || !windowsUserEnvActive() {
+		t.Fatalf("a running gateway must claim the user environment: %v", user)
+	}
+	release()
+	if len(user) != 0 {
+		t.Fatalf("a clean stop must leave nothing, so Antigravity falls back to Google: %v", user)
 	}
 
-	changed, err = installWindowsUserEnv("http://127.0.0.1:24180")
-	if err != nil || changed || store.broadcasts != 1 {
-		t.Fatalf("expected no-op second install; changed=%v broadcasts=%d err=%v", changed, store.broadcasts, err)
+	// Before the first BYOM model the gateway still claims it: Antigravity reads
+	// its environment only at start, so one opened now must already ask the
+	// gateway, or models added later stay hidden until it is reopened.
+	cfg.Antigravity.UnlockOrchestrator = false
+	release, err = claimWinEnv(cfg)
+	if err != nil || user["CLOUD_CODE_URL"] != EndpointBase(cfg) {
+		t.Fatalf("a running gateway must claim the user environment before the first model: %v %v", user, err)
 	}
-	changed, err = removeWindowsUserEnv()
-	if err != nil || !changed || store.broadcasts != 2 {
-		t.Fatalf("expected changed removal; changed=%v broadcasts=%d err=%v", changed, store.broadcasts, err)
+	release()
+	if len(user) != 0 {
+		t.Fatalf("a clean stop must leave nothing: %v", user)
 	}
-	if len(store.vals) != 0 || isWindowsUserEnvInstalled() {
-		t.Fatal("owned settings remain after removal")
+
+	t.Setenv("AGY_BYOM_NO_USER_ENV", "1")
+	if _, err := claimWinEnv(cfg); err != nil || len(user) != 0 {
+		t.Fatalf("the opt-out must keep the user environment untouched: %v %v", user, err)
 	}
 }
 
-func TestWindowsUserEnvPreservesCustomEndpoints(t *testing.T) {
-	for _, custom := range []string{"https://custom.example.com", "http://127.0.0.1:9999", "http://[::1]:9999", "http://127.0.0.1:24180"} {
-		t.Run(custom, func(t *testing.T) {
-			store := newMemWindowsEnvStore()
-			t.Cleanup(setWindowsEnvStoreForTest(store))
-			for _, key := range winEnvURLKeys {
-				_ = store.Set(key, custom)
-			}
-			_ = store.Set("GEMINI_API_KEY", "user-test-key")
-			if _, err := installWindowsUserEnv("http://127.0.0.1:24189"); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := removeWindowsUserEnv(); err != nil {
-				t.Fatal(err)
-			}
-			for _, key := range winEnvURLKeys {
-				if got, ok, _ := store.Get(key); !ok || got != custom {
-					t.Errorf("custom %s modified: %q, exists=%v", key, got, ok)
-				}
-			}
-			if got, ok, _ := store.Get("GEMINI_API_KEY"); !ok || got != "user-test-key" {
-				t.Error("custom API key modified")
-			}
-		})
-	}
-}
-
-func TestWindowsUserEnvRemovalRequiresValidOwnership(t *testing.T) {
-	for _, marker := range []string{"", "https://custom.example.com", "http://127.0.0.1:9999/path", "http://127.0.0.1", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:9999?", "http://127.0.0.1:9999#fragment"} {
-		t.Run(marker, func(t *testing.T) {
-			store := newMemWindowsEnvStore()
-			t.Cleanup(setWindowsEnvStoreForTest(store))
-			if marker != "" {
-				_ = store.Set(winEnvMarkerKey, marker)
-			}
-			for _, key := range winEnvURLKeys {
-				value := marker
-				if value == "" {
-					value = "http://127.0.0.1:9999"
-				}
-				_ = store.Set(key, value)
-			}
-			_ = store.Set("GEMINI_API_KEY", winLocalAPIKey)
-			if _, err := removeWindowsUserEnv(); err != nil {
-				t.Fatal(err)
-			}
-			for _, key := range append(append([]string{}, winEnvURLKeys...), "GEMINI_API_KEY") {
-				if _, ok, _ := store.Get(key); !ok {
-					t.Errorf("unowned %s deleted", key)
-				}
-			}
-		})
-	}
-}
-
-func TestWindowsUserEnvOwnedEndpointMove(t *testing.T) {
-	for _, base := range []string{"http://127.0.0.1:24180", "http://[::1]:24180", "http://localhost:24180"} {
-		t.Run(base, func(t *testing.T) {
-			store := newMemWindowsEnvStore()
-			t.Cleanup(setWindowsEnvStoreForTest(store))
-			if _, err := installWindowsUserEnv(base); err != nil {
-				t.Fatal(err)
-			}
-			_ = store.Set("CLOUD_CODE_URL", "http://127.0.0.1:9999")
-			const next = "http://127.0.0.1:24189"
-			if _, err := installWindowsUserEnv(next); err != nil {
-				t.Fatal(err)
-			}
-			for _, key := range winEnvURLKeys[1:] {
-				if got, _, _ := store.Get(key); got != next {
-					t.Errorf("owned %s did not follow port move: %q", key, got)
-				}
-			}
-			if _, err := removeWindowsUserEnv(); err != nil {
-				t.Fatal(err)
-			}
-			if got, ok, _ := store.Get("CLOUD_CODE_URL"); !ok || got != "http://127.0.0.1:9999" {
-				t.Fatal("unrelated loopback endpoint modified")
-			}
-			if len(store.vals) != 1 {
-				t.Fatal("owned settings remain after port-move cleanup")
-			}
-		})
-	}
-}
-
-type failingReadWindowsEnvStore struct {
-	*memWindowsEnvStore
-	key string
-	err error
-}
-
-func (s failingReadWindowsEnvStore) Get(key string) (string, bool, error) {
-	if key == s.key {
-		return "", false, s.err
-	}
-	return s.memWindowsEnvStore.Get(key)
-}
-
-func TestWindowsUserEnvReadErrorsDoNotMutate(t *testing.T) {
-	for _, key := range append(append([]string{}, winEnvURLKeys...), "GEMINI_API_KEY", winEnvMarkerKey) {
-		for _, remove := range []bool{false, true} {
-			name := key + "/install"
-			if remove {
-				name = key + "/remove"
-			}
-			t.Run(name, func(t *testing.T) {
-				store := newMemWindowsEnvStore()
-				const old = "http://127.0.0.1:24180"
-				for _, urlKey := range winEnvURLKeys {
-					_ = store.Set(urlKey, old)
-				}
-				_ = store.Set(winEnvMarkerKey, old)
-				_ = store.Set("GEMINI_API_KEY", winLocalAPIKey)
-				before := make(map[string]string)
-				for key, value := range store.vals {
-					before[key] = value
-				}
-				wantErr := errors.New("registry read failed")
-				t.Cleanup(setWindowsEnvStoreForTest(failingReadWindowsEnvStore{store, key, wantErr}))
-				var changed bool
-				var err error
-				if remove {
-					changed, err = removeWindowsUserEnv()
-				} else {
-					changed, err = installWindowsUserEnv("http://127.0.0.1:24189")
-				}
-				if !errors.Is(err, wantErr) || changed || store.broadcasts != 0 || !reflect.DeepEqual(before, store.vals) {
-					t.Fatalf("read failure mutated store: changed=%v err=%v broadcasts=%d", changed, err, store.broadcasts)
-				}
-			})
+func TestDesktopHookWantedKeepsWindowsHookBeforeFirstModel(t *testing.T) {
+	empty := config.DefaultConfig()
+	withModel := config.DefaultConfig()
+	withModel.Providers = []config.ProviderConfig{{ID: "p", Enabled: true, Models: []config.ModelConfig{{ID: "m", Enabled: true}}}}
+	for _, tc := range []struct {
+		goos string
+		cfg  config.Config
+		want bool
+	}{
+		{"windows", empty, true},
+		{"windows", withModel, true},
+		{"linux", empty, false},
+		{"darwin", empty, false},
+		{"linux", withModel, true},
+	} {
+		if got := desktopHookWanted(tc.goos, tc.cfg); got != tc.want {
+			t.Errorf("desktopHookWanted(%s, models=%d) = %v, want %v", tc.goos, len(tc.cfg.Providers), got, tc.want)
 		}
+	}
+}
+
+// Sync tests must never reach the developer's real HKCU\Environment, where an
+// installed agy-byom keeps its gateway variables.
+func TestTestBinaryNeverTouchesRealUserEnv(t *testing.T) {
+	got, err := readWinEnv(false, []string{"Path", "PATH", "TEMP", "CLOUD_CODE_URL"})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("a test binary must read an empty user environment, got %v %v", got, err)
+	}
+	if err := writeWinEnv([]winEnvChange{{Name: "CLOUD_CODE_URL"}}); err != nil {
+		t.Fatalf("a test binary's writes must go nowhere: %v", err)
 	}
 }

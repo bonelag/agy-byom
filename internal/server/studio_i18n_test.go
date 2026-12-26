@@ -155,8 +155,9 @@ for (const id of [
 const studioShell = makeEl('studio');
 const langEnBtn = makeEl('', { dataset: { lang: 'en' } });
 const langViBtn = makeEl('', { dataset: { lang: 'vi' } });
+const langZhBtn = makeEl('', { dataset: { lang: 'zh' } });
 const langToggle = ensure('lang-toggle');
-langToggle.querySelectorAll = () => [langEnBtn, langViBtn];
+langToggle.querySelectorAll = () => [langEnBtn, langViBtn, langZhBtn];
 
 const subGrid = byId['rt-subagent-grid'];
 subGrid.querySelectorAll = () => [];
@@ -327,7 +328,7 @@ async function runAsyncChecks() {
   assert.ok(!/\{[a-zA-Z0-9_]+\}/.test(allRendered.replace(/\{accountId\}/g, '')), 'found uninterpolated {var} placeholder in rendered DOM');
   assert.ok(!/\b(?:nav|status|catalog|usage|provider|model|routing|update|confirm|account|transfer|common)\.[a-z0-9_]+\b/.test(allRendered), 'found raw i18n key string in rendered DOM');
 
-  // 6. Verify every key in I18N.en and I18N.vi interpolates cleanly with no leftover {var}.
+  // 6. Verify every key in I18N.en, I18N.vi and I18N.zh interpolates cleanly with no leftover {var}.
   const sampleVars = {
     account: 'a', addBtn: 'b', amount: '1.00', avg: '10', cache: '5', cmdInstall: 'c', cmdServe: 'd',
     connect: 'e', count: '2', current: '1.0.0', d: '1', days: '7', detail: 'f', effort: 'high',
@@ -339,7 +340,7 @@ async function runAsyncChecks() {
     target: 'repo', time: '1m ago', token: 'id', total: '2', unit: 'credits', uptime: '10s',
     used: '10', user: 'u', val: '10ms', version: '1.0.0', win: '5h',
   };
-  for (const lang of ['en', 'vi']) {
+  for (const lang of ['en', 'vi', 'zh']) {
     state.lang = lang;
     for (const key of Object.keys(I18N[lang])) {
       const rendered = t(key, sampleVars);

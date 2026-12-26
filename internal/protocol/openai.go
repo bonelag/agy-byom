@@ -471,7 +471,7 @@ func GeminiToOpenAI(req *GeminiRequest, opts TranslateOptions) (*OpenAIRequest, 
 			effort = strings.ToLower(strings.TrimSpace(opts.Model.Thinking.DefaultLevel))
 		}
 		if effort != "" && !thinkingOff(effort) {
-			out.ReasoningEffort = mapOpenAIEffort(effort)
+			out.ReasoningEffort = mapOpenAIEffort(effort, opts.Model.Thinking.Efforts)
 		}
 	}
 
@@ -501,13 +501,20 @@ func thoughtSignatureForGeminiPart(extra *OpenAIToolCallExtra) string {
 	return cmp.Or(extra.signature(), PlaceholderThoughtSignature)
 }
 
-func mapOpenAIEffort(effort string) string {
-	switch strings.ToLower(strings.TrimSpace(effort)) {
+func mapOpenAIEffort(effort string, supported []string) string {
+	switch e := strings.ToLower(strings.TrimSpace(effort)); e {
 	case "minimal", "low":
 		return "low"
 	case "medium":
 		return "medium"
-	case "high", "xhigh", "max", "ultra":
+	case "high":
+		return "high"
+	case "xhigh", "max", "ultra":
+		for _, s := range supported {
+			if strings.EqualFold(strings.TrimSpace(s), e) {
+				return e
+			}
+		}
 		return "high"
 	default:
 		return "high"

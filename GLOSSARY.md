@@ -28,10 +28,38 @@ _Avoid_: Compaction, interactive turn
 An opt-in gateway safeguard that drops older atomic conversation turns before dispatch so a request fits within a target model's context window.
 _Avoid_: Compaction, summarization
 
+### Fallback & Provider Pools
+
+**Hidden Model**:
+A configured model that stays routable as a fallback, tier or subagent target but is left out of the Antigravity model picker and discovery lists.
+_Avoid_: Disabled model, private model
+
+**Fallback Policy**:
+The operator-controlled rule for which failed upstream outcomes move a request onto the next target; transient and capacity failures always qualify, and extra statuses can be added on top.
+_Avoid_: Retry policy, failover list
+
+**Payload Error**:
+An upstream rejection caused by the request itself rather than the target, so every target on the same endpoint would reject it identically.
+_Avoid_: Client error, bad key
+
+**Fallback Storm**:
+A cascade where one **Payload Error** is retried across every key and model in a fallback list, burning quota and breaker health without ever succeeding.
+_Avoid_: Retry loop
+
+**Outbound Proxy**:
+An operator-configured proxy that carries the gateway's provider and account sign-in traffic to upstreams, and never loopback targets.
+_Avoid_: System proxy, gateway proxy
+
+### Antigravity Integration
+
+**Env Hook**:
+A generated shell snippet that exposes the gateway endpoint to Antigravity processes only while they resolve their launch environment, and scrubs it from ordinary child shells.
+_Avoid_: Global environment variables, shell wrapper
+
 ### Reasoning & Replay
 
 **Replay Cache**:
-A bounded, in-memory, server-side store that retains provider reasoning artifacts (such as cryptographic signatures or scoped reasoning text) across turns without emitting synthetic signatures onto the Antigravity wire.
+A bounded, in-memory, server-side store that retains provider reasoning artifacts (such as cryptographic signatures or scoped reasoning text) and small per-endpoint capability facts across turns, without emitting synthetic signatures onto the Antigravity wire.
 _Avoid_: Prompt cache, conversation history
 
 **Preserve Reasoning**:

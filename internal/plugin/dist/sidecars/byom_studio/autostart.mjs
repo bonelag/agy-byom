@@ -48,10 +48,8 @@ export async function launchGateway({
   } catch {
     return false;
   }
-  if (platform === 'win32' && await startProcess(spawnProcess, 'schtasks', ['/Run', '/TN', 'agy-byom'], true, timeoutMs)) {
-    return true;
-  }
   const binary = resolveBinary();
   if (!binary) return false;
-  return startProcess(spawnProcess, binary, ['serve'], false, timeoutMs);
+  const args = platform === 'win32' ? ['serve', '--supervise'] : ['serve'];
+  return startProcess(spawnProcess, binary, args, false, timeoutMs);
 }

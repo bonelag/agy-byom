@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"agy-byom/internal/config"
 )
 
 type fakeGateway struct {
@@ -21,6 +23,13 @@ type fakeGateway struct {
 // installHookWithFakeGateway installs the env hook pointing at a local
 // /healthz stub and returns the generated script path plus the gateway URL.
 func installHookWithFakeGateway(t *testing.T, shell string) fakeGateway {
+	t.Helper()
+	return installHookWithFakeGatewayCfg(t, shell, nil)
+}
+
+// installHookWithFakeGatewayCfg is installHookWithFakeGateway with an optional
+// config mutation applied before the hook is generated.
+func installHookWithFakeGatewayCfg(t *testing.T, shell string, mutate func(*config.Config)) fakeGateway {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX env hook only")
@@ -41,6 +50,9 @@ func installHookWithFakeGateway(t *testing.T, shell string) fakeGateway {
 	}))
 	t.Cleanup(srv.Close)
 	cfg.Server.Port = srv.Listener.Addr().(*net.TCPAddr).Port
+	if mutate != nil {
+		mutate(&cfg)
+	}
 
 	if _, err := InstallDesktopHook(cfg); err != nil {
 		t.Fatalf("InstallDesktopHook: %v", err)
@@ -233,37 +245,6 @@ func TestFishHookMatchesAntigravityIDE(t *testing.T) {
 	}
 }
 
-func TestWindowsLauncherAutoStartsGatewayAndFailsSafe(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("Windows launcher test only")
-	}
-	_, cfg := isolateSyncEnv(t)
-	cfg.Server.Port = 24189
-	st, err := InstallDesktopHook(cfg)
-	if err != nil {
-		t.Fatalf("InstallDesktopHook: %v", err)
-	}
-	raw, err := os.ReadFile(st.EnvFile)
-	if err != nil {
-		t.Fatalf("read launcher: %v", err)
-	}
-	text := string(raw)
-	if !strings.Contains(text, "\r\n") {
-		t.Error("launcher should use CRLF line endings for cmd.exe labels")
-	}
-	for _, want := range []string{
-		`set "BYOM_BASE=http://127.0.0.1:24189"`,
-		`curl.exe -fsS --max-time 1 "%BYOM_BASE%/healthz"`,
-		`start "" wscript.exe "%BYOM_VBS%"`,
-		`if defined BYOM_UP (`,
-		`set "CLOUD_CODE_URL=%BYOM_BASE%"`,
-	} {
-		if !strings.Contains(text, want) {
-			t.Errorf("launcher missing %q", want)
-		}
-	}
-}
-
 func TestInstallDesktopHookIPv6AndFishSyntax(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX env hook only")
@@ -335,6 +316,30 @@ func TestWindowsLaunchScriptCRLFAndASCII(t *testing.T) {
 	}
 	if !strings.HasSuffix(script, ")\r\n") {
 		t.Fatalf("launch script should end with CRLF:\n%q", script)
+	}
+	// Antigravity IDE 2.10 installs to Programs\Antigravity IDE; the Desktop
+	// App keeps priority when both are installed.
+	app := strings.Index(script, `Programs\Antigravity\Antigravity.exe`)
+	ide := strings.Index(script, `Programs\Antigravity IDE\Antigravity IDE.exe`)
+	if app < 0 || ide < 0 || ide < app {
+		t.Fatalf("launch script should look for the Desktop App, then the IDE:\n%q", script)
+	}
+}
+
+func TestWindowsLaunchScriptWithBundle(t *testing.T) {
+	bundle := `C:\Users\me\.config\agy-byom\certs\ca-bundle.pem`
+	script := windowsLaunchScriptWithBundle("http://127.0.0.1:24180", bundle)
+	if strings.Contains(strings.ReplaceAll(script, "\r\n", ""), "\n") {
+		t.Fatalf("launch script has a bare LF line ending:\n%q", script)
+	}
+	for i := 0; i < len(script); i++ {
+		if script[i] > 127 {
+			t.Fatalf("launch script contains non-ASCII byte 0x%02x at %d", script[i], i)
+		}
+	}
+	wantLine := `if "%SSL_CERT_FILE%"=="" set "SSL_CERT_FILE=` + bundle + `"`
+	if !strings.Contains(script, wantLine) {
+		t.Fatalf("launch script missing guarded SSL_CERT_FILE line %q:\n%s", wantLine, script)
 	}
 }
 

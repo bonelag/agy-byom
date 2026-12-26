@@ -16,8 +16,11 @@ If an update is available, re-run the installer (it updates in place):
 # macOS / Linux
 curl -fsSL https://raw.githubusercontent.com/minhdevtry/agy-byom/main/get.sh | bash
 
-# Windows (PowerShell)
-irm https://raw.githubusercontent.com/minhdevtry/agy-byom/main/get.ps1 | iex
+# Windows (recommended; avoids PowerShell npx.ps1 ExecutionPolicy blocks)
+npx.cmd -y agy-byom@latest install
+
+# Windows (Command Prompt fallback, no Node.js)
+curl.exe -fsSL https://raw.githubusercontent.com/minhdevtry/agy-byom/main/get.cmd -o "%TEMP%\agy-byom-get.cmd" && "%TEMP%\agy-byom-get.cmd"
 ```
 
 ## 2. What to include
@@ -37,7 +40,16 @@ irm https://raw.githubusercontent.com/minhdevtry/agy-byom/main/get.ps1 | iex
 
 `agy-byom doctor --json` already masks every API key and token, so its output is safe to attach after a quick scan.
 
-## 3. Three ways to report
+## 3. Four ways to report
+
+### Option 0 — `agy-byom report` (recommended)
+
+```bash
+agy-byom fix      # repairs what is safe to repair (service, sync, plugin, dangling fallback entries)
+agy-byom report   # prepares a redacted report if something is still broken
+```
+
+`report` saves a Markdown file under `reports/` next to your config vault and prints a pre-filled GitHub issue link and a `mailto:` link. **Nothing is sent by agy-byom.** The report leaves out API keys, tokens, provider names, base URLs, model IDs, e-mail addresses and your home path; read it before you send it.
 
 ### Option 1 — GitHub issue (fastest if you have an account)
 
