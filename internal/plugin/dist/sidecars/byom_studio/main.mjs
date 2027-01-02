@@ -34,7 +34,11 @@ async function ensureGatewayRunning() {
   } catch {
     // Offline — try starting the local gateway daemon in the background.
   }
-  await launchGateway({ gatewayURL: GATEWAY, resolveBinary: resolveGatewayBinary });
+  await launchGateway({
+    gatewayURL: GATEWAY,
+    resolveBinary: resolveGatewayBinary,
+    parentPid: process.pid,
+  });
 }
 
 ensureGatewayRunning();

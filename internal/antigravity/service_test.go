@@ -480,7 +480,7 @@ func TestBuildWindowsRunCommand(t *testing.T) {
 	})
 }
 
-func TestInstallWindowsStartupWritesRunKeyAndCleansLegacyVBS(t *testing.T) {
+func TestInstallWindowsStartupRemovesRunKeyAndCleansLegacyVBS(t *testing.T) {
 	home := t.TempDir()
 	appData := filepath.Join(home, "AppData")
 	t.Setenv("APPDATA", appData)
@@ -494,22 +494,16 @@ func TestInstallWindowsStartupWritesRunKeyAndCleansLegacyVBS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	regVal := mockWindowsRunKey(t, "")
-	var order []string
-	var startedName string
-	var startedArgs []string
+	regVal := mockWindowsRunKey(t, `"C:\old\agy-byom.exe" serve --supervise`)
+	var started bool
+	var stopped bool
 	mockWindowsStopAndStart(t,
-		func(self int) error {
-			if self != os.Getpid() {
-				t.Errorf("stop self = %d, want %d", self, os.Getpid())
-			}
-			order = append(order, "stop")
+		func(int) error {
+			stopped = true
 			return nil
 		},
-		func(name string, args ...string) error {
-			order = append(order, "start")
-			startedName = name
-			startedArgs = args
+		func(string, ...string) error {
+			started = true
 			return nil
 		},
 	)
@@ -522,17 +516,14 @@ func TestInstallWindowsStartupWritesRunKeyAndCleansLegacyVBS(t *testing.T) {
 	if !strings.Contains(msg, windowsRunKeyPath) {
 		t.Fatalf("unexpected msg: %q", msg)
 	}
-	if *regVal != `"`+bin+`" serve --supervise` {
-		t.Fatalf("Run key = %q", *regVal)
+	if *regVal != "" {
+		t.Fatalf("Run key should be removed, got %q", *regVal)
 	}
 	if _, err := os.Stat(vbsPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("legacy VBS should be removed, stat err = %v", err)
 	}
-	if !reflect.DeepEqual(order, []string{"stop", "start"}) {
-		t.Fatalf("order = %#v, want [stop start]", order)
-	}
-	if startedName != bin || !reflect.DeepEqual(startedArgs, []string{"serve", "--supervise"}) {
-		t.Fatalf("started = %q %#v", startedName, startedArgs)
+	if started || stopped {
+		t.Fatalf("installWindowsStartup must not start or kill a standalone daemon: started=%v stopped=%v", started, stopped)
 	}
 }
 
@@ -693,11 +684,11 @@ func TestShutdownEventNameAndGatewayLogPath(t *testing.T) {
 	}
 }
 
-func TestInstallAndRestartWindowsStartupWaitForGateway(t *testing.T) {
+func TestStartHiddenGatewayAndRestartWaitForGateway(t *testing.T) {
 	home := t.TempDir()
 	setServiceTestHome(t, home)
 	t.Setenv("APPDATA", filepath.Join(home, "AppData"))
-	regVal := mockWindowsRunKey(t, "")
+	regVal := mockWindowsRunKey(t, `"C:\bin\agy-byom.exe" serve --supervise`)
 
 	origStop := stopWindowsServeProcesses
 	stopWindowsServeProcesses = func(int) error { return nil }
@@ -720,13 +711,21 @@ func TestInstallAndRestartWindowsStartupWaitForGateway(t *testing.T) {
 	if _, err := installWindowsStartup(`C:\bin\agy-byom.exe`); err != nil {
 		t.Fatalf("installWindowsStartup: %v", err)
 	}
-	if !reflect.DeepEqual(events, []string{"start", "wait"}) {
-		t.Fatalf("install events = %v, want [start wait]", events)
+	if len(events) != 0 {
+		t.Fatalf("installWindowsStartup must not launch daemon, got %v", events)
 	}
-	if *regVal == "" {
-		t.Fatal("expected Run key to be written")
+	if *regVal != "" {
+		t.Fatalf("expected Run key to be removed, got %q", *regVal)
 	}
 
+	if err := StartHiddenGateway(`C:\bin\agy-byom.exe`, "serve", "--supervise"); err != nil {
+		t.Fatalf("StartHiddenGateway: %v", err)
+	}
+	if len(events) == 0 || events[0] != "start" {
+		t.Fatalf("StartHiddenGateway events = %v, want leading start", events)
+	}
+
+	*regVal = `"C:\bin\agy-byom.exe" serve --supervise`
 	events = nil
 	ok, err := restartWindowsStartup()
 	if err != nil || !ok {
@@ -734,5 +733,17 @@ func TestInstallAndRestartWindowsStartupWaitForGateway(t *testing.T) {
 	}
 	if !reflect.DeepEqual(events, []string{"start", "wait"}) {
 		t.Fatalf("restart events = %v, want [start wait]", events)
+	}
+}
+
+func TestWatchParentExitStopCancelsCleanly(t *testing.T) {
+	called := false
+	stop, err := WatchParentExit(os.Getpid(), func() { called = true })
+	if err != nil {
+		t.Fatalf("WatchParentExit(self): %v", err)
+	}
+	stop()
+	if called {
+		t.Fatal("onExit must not fire when stopped while parent is alive")
 	}
 }

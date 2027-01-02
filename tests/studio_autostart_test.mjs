@@ -36,9 +36,16 @@ test('Windows spawns supervised gateway directly without schtasks', async () => 
   assert.equal(mock.calls[0].options.windowsHide, true);
 });
 
+test('Windows forwards parentPid so gateway stops with Antigravity', async () => {
+  const mock = mockSpawn([0]);
+  assert.equal(await launchGateway({ platform: 'win32', parentPid: 1234, ...mock, resolveBinary: () => binary }), true);
+  assert.deepEqual(mock.calls[0].args, ['serve', '--supervise', '--parent-pid', '1234']);
+  assert.equal(mock.calls[0].options.windowsHide, true);
+});
+
 test('non-Windows spawns serve directly', async () => {
   const mock = mockSpawn([0]);
-  assert.equal(await launchGateway({ platform: 'linux', ...mock, resolveBinary: () => binary }), true);
+  assert.equal(await launchGateway({ platform: 'linux', parentPid: 1234, ...mock, resolveBinary: () => binary }), true);
   assert.equal(mock.calls.length, 1);
   assert.equal(mock.calls[0].command, binary);
   assert.deepEqual(mock.calls[0].args, ['serve']);

@@ -64,7 +64,7 @@ echo Installed binary: %BIN_PATH%
 
 call :ensure_user_path "%BIN_DIR%"
 
-echo ==^> Installing Startup launcher ^& Antigravity integration...
+echo ==^> Removing boot autostart ^& configuring Antigravity integration...
 "%BIN_PATH%" install --sync
 if errorlevel 1 exit /b %ERRORLEVEL%
 del /f /q "%BIN_OLD%" >nul 2>&1

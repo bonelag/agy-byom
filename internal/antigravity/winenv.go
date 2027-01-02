@@ -182,11 +182,14 @@ func syncWindowsUserEnv(base string, install bool) (kept []string, err error) {
 }
 
 // syncWindowsUserEnvWithBundle points the user environment at base and
-// bundlePath (install=true) or takes out what agy-byom wrote. It returns the
-// variables kept because the user had set them, and writes nothing when no
-// change is needed.
+// bundlePath (install=true) or takes out what agy-byom wrote. On Windows the
+// global user environment is only written when AGY_BYOM_ENABLE_USER_ENV=1
+// (opt-in for boot-time daemons); otherwise any agy-byom-owned keys are
+// scrubbed so cold-starting Antigravity directly never hits a dead loopback
+// proxy before sidecars start. It returns the variables kept because the user
+// had set them, and writes nothing when no change is needed.
 func syncWindowsUserEnvWithBundle(base, bundlePath string, install bool) (kept []string, err error) {
-	if os.Getenv("AGY_BYOM_NO_USER_ENV") == "1" {
+	if os.Getenv("AGY_BYOM_NO_USER_ENV") == "1" || os.Getenv("AGY_BYOM_ENABLE_USER_ENV") != "1" {
 		install = false
 	}
 	user, err := readWinEnv(false, winEnvNames())

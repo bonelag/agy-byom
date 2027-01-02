@@ -341,6 +341,9 @@ func TestWindowsLaunchScriptWithBundle(t *testing.T) {
 	if !strings.Contains(script, wantLine) {
 		t.Fatalf("launch script missing guarded SSL_CERT_FILE line %q:\n%s", wantLine, script)
 	}
+	if !strings.Contains(script, `serve --ensure-running`) || !strings.Contains(script, `if not defined AGY_BYOM_BIN goto :launch`) {
+		t.Fatalf("launch script should ensure the gateway is running before setting proxy env:\n%s", script)
+	}
 }
 
 // --- real-shell coverage: zsh RC delivery, ZDOTDIR, space-in-path ---

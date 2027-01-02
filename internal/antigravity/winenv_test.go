@@ -171,16 +171,33 @@ func TestPlanWinEnvInstallWithBundle(t *testing.T) {
 
 func TestClaimWinEnvWithBundleAndOptOut(t *testing.T) {
 	const bundle = `C:\Users\me\.config\agy-byom\certs\ca-bundle.pem`
-	user := map[string]string{}
+	user := map[string]string{
+		"CLOUD_CODE_URL":  testBase,
+		winEnvOwnerVar:    testBase,
+		winEnvSSLVar:      bundle,
+		winEnvSSLOwnerVar: bundle,
+	}
 	fakeWinEnv(t, user)
 
 	cfg := config.DefaultConfig()
+	// By default (no AGY_BYOM_ENABLE_USER_ENV=1), claiming scrubs stale owned vars
+	// instead of polluting HKCU\Environment.
 	release, err := claimWinEnvWithBundle(cfg, bundle)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(user) != 0 {
+		t.Fatalf("default claim must scrub stale owned vars: %v", user)
+	}
+	release()
+
+	t.Setenv("AGY_BYOM_ENABLE_USER_ENV", "1")
+	release, err = claimWinEnvWithBundle(cfg, bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if user[winEnvSSLVar] != bundle || user[winEnvSSLOwnerVar] != bundle {
-		t.Fatalf("expected SSL_CERT_FILE and owner var set: %v", user)
+		t.Fatalf("expected SSL_CERT_FILE and owner var set when opted in: %v", user)
 	}
 	release()
 	if len(user) != 0 {
@@ -235,6 +252,7 @@ func fakeWinEnv(t *testing.T, user map[string]string) *int {
 }
 
 func TestSyncWindowsUserEnvRoundTrip(t *testing.T) {
+	t.Setenv("AGY_BYOM_ENABLE_USER_ENV", "1")
 	user := map[string]string{"PATH": `C:\x`}
 	writes := fakeWinEnv(t, user)
 
@@ -263,6 +281,7 @@ func TestSyncWindowsUserEnvRoundTrip(t *testing.T) {
 }
 
 func TestClaimWinEnvFollowsTheGatewayLifetime(t *testing.T) {
+	t.Setenv("AGY_BYOM_ENABLE_USER_ENV", "1")
 	user := map[string]string{}
 	fakeWinEnv(t, user)
 

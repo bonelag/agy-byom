@@ -5,6 +5,9 @@ package antigravity
 import (
 	"fmt"
 	"os/exec"
+	"sync"
+	"syscall"
+	"time"
 )
 
 func writeWindowsRunKeyPlatform(string) error {
@@ -35,4 +38,39 @@ func SignalShutdownEvent(int) bool {
 // ListenShutdownEvent is a no-op on non-Windows platforms.
 func ListenShutdownEvent(func()) (stop func(), err error) {
 	return func() {}, nil
+}
+
+// WatchParentExit polls pid liveness on non-Windows platforms and invokes
+// onExit once if the process disappears.
+func WatchParentExit(pid int, onExit func()) (stop func(), err error) {
+	if pid <= 0 {
+		return func() {}, nil
+	}
+	quit := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			if err := syscall.Kill(pid, 0); err != nil && err != syscall.EPERM {
+				if onExit != nil {
+					onExit()
+				}
+				return
+			}
+			select {
+			case <-quit:
+				return
+			case <-t.C:
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(quit)
+			<-done
+		})
+	}, nil
 }

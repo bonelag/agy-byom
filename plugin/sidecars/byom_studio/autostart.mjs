@@ -39,6 +39,7 @@ export async function launchGateway({
   platform = process.platform,
   spawnProcess = spawn,
   resolveBinary,
+  parentPid = 0,
   timeoutMs = 5000,
 }) {
   // An override may refer to another instance; never launch the default daemon for it.
@@ -51,5 +52,8 @@ export async function launchGateway({
   const binary = resolveBinary();
   if (!binary) return false;
   const args = platform === 'win32' ? ['serve', '--supervise'] : ['serve'];
+  if (platform === 'win32' && Number.isInteger(parentPid) && parentPid > 0) {
+    args.push('--parent-pid', String(parentPid));
+  }
   return startProcess(spawnProcess, binary, args, false, timeoutMs);
 }

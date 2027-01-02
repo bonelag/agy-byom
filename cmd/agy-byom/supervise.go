@@ -152,7 +152,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func cmdServeSupervise(cfgPath string, port int) error {
+func cmdServeSupervise(cfgPath string, port, parentPID int) error {
 	lockDir, err := supervisorLockDir(cfgPath)
 	if err != nil {
 		return err
@@ -168,9 +168,19 @@ func cmdServeSupervise(cfgPath string, port int) error {
 	}
 	defer stopEvent()
 
-	release, err := filelock.Acquire(ctx, lockPath, 50*time.Millisecond)
+	stopParentWatch, pErr := antigravity.WatchParentExit(parentPID, stopSignals)
+	if pErr != nil {
+		fmt.Fprintf(os.Stderr, "! Warning: could not watch parent process %d: %v\n", parentPID, pErr)
+	}
+	defer stopParentWatch()
+
+	lockTimeout := 50 * time.Millisecond
+	if parentPID > 0 {
+		lockTimeout = 3 * time.Second
+	}
+	release, err := filelock.Acquire(ctx, lockPath, lockTimeout)
 	if err != nil {
-		if errors.Is(err, filelock.ErrTimeout) {
+		if errors.Is(err, filelock.ErrTimeout) || errors.Is(err, context.Canceled) {
 			return nil
 		}
 		return fmt.Errorf("acquire supervisor lock %s: %w", lockPath, err)

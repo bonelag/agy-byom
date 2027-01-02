@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -159,10 +160,47 @@ func cmdServe(args []string) error {
 	cfgPath := fs.String("config", "", "Path to config.json vault")
 	portFlag := fs.Int("port", 0, "Override listen port on 127.0.0.1")
 	supervise := fs.Bool("supervise", false, "Run crash-recovery supervisor loop for the gateway")
+	parentPID := fs.Int("parent-pid", 0, "Exit cleanly when the given parent PID exits")
+	ensureRunning := fs.Bool("ensure-running", false, "Start the gateway hidden in the background if it is not already answering")
 	_ = fs.Parse(args)
 
+	if *ensureRunning {
+		store, err := config.NewStore(*cfgPath)
+		if err != nil {
+			return err
+		}
+		base := antigravity.EndpointBase(store.Get())
+		if antigravity.GatewayAnswers(base) {
+			return nil
+		}
+		exe, err := osExecutable()
+		if err != nil {
+			return err
+		}
+		childArgs := []string{"serve"}
+		if runtime.GOOS == "windows" {
+			childArgs = append(childArgs, "--supervise")
+		}
+		if strings.TrimSpace(*cfgPath) != "" {
+			childArgs = append(childArgs, "--config", *cfgPath)
+		}
+		if *portFlag > 0 {
+			childArgs = append(childArgs, "--port", strconv.Itoa(*portFlag))
+		}
+		if *parentPID > 0 {
+			childArgs = append(childArgs, "--parent-pid", strconv.Itoa(*parentPID))
+		}
+		if err := antigravity.StartHiddenGateway(exe, childArgs...); err != nil {
+			return err
+		}
+		if !antigravity.GatewayAnswers(base) {
+			return fmt.Errorf("gateway did not respond at %s/healthz", base)
+		}
+		return nil
+	}
+
 	if *supervise {
-		return cmdServeSupervise(*cfgPath, *portFlag)
+		return cmdServeSupervise(*cfgPath, *portFlag, *parentPID)
 	}
 
 	store, err := config.NewStore(*cfgPath)
@@ -216,6 +254,12 @@ func cmdServe(args []string) error {
 		fmt.Fprintf(os.Stderr, "! Warning: could not create Windows shutdown event: %v\n", evErr)
 	}
 	defer stopShutdownEvent()
+
+	stopParentWatch, pErr := antigravity.WatchParentExit(*parentPID, stop)
+	if pErr != nil {
+		fmt.Fprintf(os.Stderr, "! Warning: could not watch parent process %d: %v\n", *parentPID, pErr)
+	}
+	defer stopParentWatch()
 
 	srv.SetShutdownFunc(stop)
 

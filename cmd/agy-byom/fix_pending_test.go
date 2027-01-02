@@ -240,18 +240,21 @@ func TestWindowsUserEnvPending(t *testing.T) {
 	cases := []struct {
 		name      string
 		goos      string
+		enableEnv string
 		noUserEnv string
 		userEnv   bool
 		want      bool
 	}{
-		{"windows missing user env", "windows", "", false, true},
-		{"windows active user env", "windows", "", true, false},
-		{"windows opted out", "windows", "1", false, false},
-		{"linux ignored", "linux", "", false, false},
-		{"darwin ignored", "darwin", "", false, false},
+		{"windows default does not require user env", "windows", "", "", false, false},
+		{"windows opted in missing user env", "windows", "1", "", false, true},
+		{"windows opted in active user env", "windows", "1", "", true, false},
+		{"windows opted out overrides enable", "windows", "1", "1", false, false},
+		{"linux ignored", "linux", "1", "", false, false},
+		{"darwin ignored", "darwin", "1", "", false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AGY_BYOM_ENABLE_USER_ENV", tc.enableEnv)
 			st := antigravity.SyncStatus{DesktopHook: antigravity.DesktopHookStatus{UserEnv: tc.userEnv}}
 			if got := windowsUserEnvPending(tc.goos, tc.noUserEnv, st); got != tc.want {
 				t.Fatalf("windowsUserEnvPending = %v, want %v", got, tc.want)

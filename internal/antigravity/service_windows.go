@@ -25,6 +25,7 @@ const (
 	winStatusInfoLenMismatch   = 0xC0000004
 	winStatusBufferTooSmall    = 0xC0000023
 	winStatusBufferOverflow    = 0x80000005
+	winErrorInvalidParameter   = syscall.Errno(87)
 )
 
 var (
@@ -34,6 +35,7 @@ var (
 	procCreateEventW           = kernel32DLL.NewProc("CreateEventW")
 	procOpenEventW             = kernel32DLL.NewProc("OpenEventW")
 	procSetEvent               = kernel32DLL.NewProc("SetEvent")
+	procWaitForMultipleObjects = kernel32DLL.NewProc("WaitForMultipleObjects")
 	procQueryFullProcessImageW = kernel32DLL.NewProc("QueryFullProcessImageNameW")
 	procNtQueryInformationProc = ntdllDLL.NewProc("NtQueryInformationProcess")
 )
@@ -321,6 +323,69 @@ func ListenShutdownEvent(onShutdown func()) (stop func(), err error) {
 			_, _, _ = procSetEvent.Call(uintptr(handle))
 			<-done
 			_ = syscall.CloseHandle(handle)
+		})
+	}, nil
+}
+
+// WatchParentExit waits for the given parent PID to terminate (using a native
+// Win32 process handle with zero polling) and invokes onExit once. Calling the
+// returned stop function cancels the watch cleanly without invoking onExit.
+func WatchParentExit(pid int, onExit func()) (stop func(), err error) {
+	if pid <= 0 {
+		return func() {}, nil
+	}
+	parent, openErr := syscall.OpenProcess(syscall.SYNCHRONIZE, false, uint32(pid))
+	if openErr != nil {
+		if errors.Is(openErr, winErrorInvalidParameter) {
+			if onExit != nil {
+				onExit()
+			}
+			return func() {}, nil
+		}
+		return func() {}, fmt.Errorf("OpenProcess(parent=%d): %w", pid, openErr)
+	}
+	cancelHandle, _, callErr := procCreateEventW.Call(0, 1, 0, 0)
+	if cancelHandle == 0 {
+		_ = syscall.CloseHandle(parent)
+		return func() {}, fmt.Errorf("CreateEventW(parent-watch): %w", callErr)
+	}
+	cancelEv := syscall.Handle(cancelHandle)
+
+	var (
+		mu      sync.Mutex
+		stopped bool
+		done    = make(chan struct{})
+	)
+	go func() {
+		defer close(done)
+		handles := [2]syscall.Handle{parent, cancelEv}
+		ev, _, _ := procWaitForMultipleObjects.Call(
+			2,
+			uintptr(unsafe.Pointer(&handles[0])),
+			0,
+			uintptr(syscall.INFINITE),
+		)
+		if uint32(ev) != syscall.WAIT_OBJECT_0 {
+			return
+		}
+		mu.Lock()
+		shouldCall := !stopped
+		mu.Unlock()
+		if shouldCall && onExit != nil {
+			onExit()
+		}
+	}()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			mu.Lock()
+			stopped = true
+			mu.Unlock()
+			_, _, _ = procSetEvent.Call(uintptr(cancelEv))
+			<-done
+			_ = syscall.CloseHandle(cancelEv)
+			_ = syscall.CloseHandle(parent)
 		})
 	}, nil
 }

@@ -73,8 +73,9 @@ var (
 	startHiddenServiceCmd     = startHiddenServiceCmdPlatform
 )
 
-// InstallService installs agy-byom as a user-level background daemon for the
-// current OS (Linux systemd --user, macOS LaunchAgent, Windows HKCU Run key).
+// InstallService installs agy-byom as a user-level background daemon on
+// Linux/macOS. On Windows it removes any legacy login/boot autostart entries
+// so the gateway only starts hidden on demand when Antigravity opens.
 func InstallService(binaryPath string) (string, error) {
 	if binaryPath == "" {
 		exe, err := os.Executable()
@@ -798,25 +799,41 @@ func buildLaunchAgentPlist(absBin, logPath string) string {
 `, xmlEscape(absBin), xmlEscape(logPath), xmlEscape(logPath))
 }
 
-func installWindowsStartup(absBin string) (string, error) {
-	cmdLine, args, err := buildWindowsRunCommand(absBin)
+// StartHiddenGateway launches binaryPath detached with no console window on
+// Windows (or normally on other OSes) and waits briefly for /healthz on
+// Windows. It never registers login or boot autostart.
+func StartHiddenGateway(binaryPath string, args ...string) error {
+	if binaryPath == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		binaryPath = exe
+	}
+	absBin, err := filepath.Abs(binaryPath)
 	if err != nil {
-		return "", err
-	}
-	if err := writeWindowsRunKey(cmdLine); err != nil {
-		return "", fmt.Errorf("write HKCU\\%s\\%s: %w", windowsRunKeyPath, windowsRunValueName, err)
-	}
-	removeLegacyWindowsStartupVBS()
-	// Stop any existing serve / serve --supervise process before launching the
-	// new supervised instance so the port is free.
-	if err := stopWindowsServeProcesses(os.Getpid()); err != nil {
-		return "", fmt.Errorf("registered autostart at HKCU\\%s\\%s, but failed to stop existing gateway: %w", windowsRunKeyPath, windowsRunValueName, err)
+		return err
 	}
 	if err := startHiddenServiceCmd(absBin, args...); err != nil {
-		return "", fmt.Errorf("registered autostart at HKCU\\%s\\%s, but failed to start gateway: %w", windowsRunKeyPath, windowsRunValueName, err)
+		return err
 	}
-	waitForWindowsGateway()
-	return fmt.Sprintf("Installed and started Windows autostart entry HKCU\\%s\\%s (command: %s)", windowsRunKeyPath, windowsRunValueName, cmdLine), nil
+	if runtime.GOOS == "windows" {
+		waitForWindowsGateway()
+	}
+	return nil
+}
+
+// GatewayAnswers reports whether the gateway at base answers /healthz.
+func GatewayAnswers(base string) bool {
+	return gatewayAnswers(base)
+}
+
+func installWindowsStartup(_ string) (string, error) {
+	removeLegacyWindowsStartupVBS()
+	if err := deleteWindowsRunKey(); err != nil {
+		return "", fmt.Errorf("remove HKCU\\%s\\%s: %w", windowsRunKeyPath, windowsRunValueName, err)
+	}
+	return fmt.Sprintf("Disabled Windows login autostart (removed HKCU\\%s\\%s if present); gateway now starts hidden only when Antigravity opens", windowsRunKeyPath, windowsRunValueName), nil
 }
 
 func quoteSystemdArg(s string) string {

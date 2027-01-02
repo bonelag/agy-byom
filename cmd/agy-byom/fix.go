@@ -265,6 +265,9 @@ func realFixEnv(store *config.Store) fixEnv {
 					return nil
 				}
 			}
+			if runtime.GOOS == "windows" {
+				return antigravity.StartHiddenGateway("", "serve", "--supervise")
+			}
 			_, err := antigravity.InstallService("")
 			return err
 		},
@@ -340,10 +343,11 @@ func pendingAntigravityItems(cfg config.Config) int {
 	return n
 }
 
-// windowsUserEnvPending reports whether Windows is missing the gateway URL in
-// HKCU\Environment (unless the user opted out via AGY_BYOM_NO_USER_ENV=1).
+// windowsUserEnvPending reports whether Windows is missing the opted-in
+// gateway URL in HKCU\Environment (AGY_BYOM_ENABLE_USER_ENV=1 and not opted
+// out via AGY_BYOM_NO_USER_ENV=1).
 func windowsUserEnvPending(goos, noUserEnv string, st antigravity.SyncStatus) bool {
-	return goos == "windows" && noUserEnv != "1" && !st.DesktopHook.UserEnv
+	return goos == "windows" && os.Getenv("AGY_BYOM_ENABLE_USER_ENV") == "1" && noUserEnv != "1" && !st.DesktopHook.UserEnv
 }
 
 // hookPending reports whether the shell hook is still missing. A hook whose
