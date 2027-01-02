@@ -74,7 +74,7 @@ nodes['.m-quick-add'].onclick();
 const manual = state.config.providers[0].models[0];
 assert.strictEqual(manual.reasoning, true);
 assert.strictEqual(manual.thinking.mode, 'anthropic-adaptive');
-assert.strictEqual(JSON.stringify(manual.inputs), '["text"]');
+assert.strictEqual(JSON.stringify(manual.inputs), '["text","image"]');
 pickerNodes['.picker-add-all'].onclick();
 const found = state.config.providers[0].models[1];
 assert.strictEqual(JSON.stringify(found.inputs), '["text","video"]');

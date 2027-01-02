@@ -76,6 +76,8 @@ curl.exe -fsSL https://raw.githubusercontent.com/minhdevtry/agy-byom/main/get.cm
 
 [Privacy policy](PRIVACY.md) · [Code signing policy](docs/CODE_SIGNING.md)
 
+目前的 Windows 发行版尚未签名；SignPath 正在审核我们的签名配置。启用签名后：Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
 ## 功能简介
 
 **agy-byom 是一款独立的 Antigravity 插件，通过本地网关为 App、IDE 和 CLI 接入模型。** 可接入本地模型或自己的 ChatGPT、Kiro、Anthropic 账号和兼容 OpenAI 的服务。网关调整端点设置和模型列表，不修改 Google 二进制文件。默认监听 `127.0.0.1:24180`，并将请求转发至所选服务。
@@ -256,7 +258,7 @@ agy-byom detect-local --add --sync
 
 ## 功能亮点
 
-- **支持各种服务商协议：** Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses，支持 prompt-cache 断点和 thinking。
+- **支持各种服务商协议：** Anthropic Messages、OpenAI Chat Completions、OpenAI Responses 和原生 Gemini（`gemini-native`），支持 prompt-cache 断点和 thinking。声明了 `audio` 输入的模型可接收内联音频：Chat Completions（WAV、MP3）、原生 Gemini（WAV、MP3、M4A、AAC、FLAC、Ogg、WebM 等）以及 ChatGPT 登录（另支持 MP4/M4A）。
 - **多账号 ChatGPT 池**（Free、Plus、Pro）：轮换、自动 429 冷却、每个账号的实时配额条。
 - **Kiro 订阅：** 浏览器登录或复用已有会话，实时显示额度用量。
 - **Orchestrator + Executor + `/swarm`：** 把你的模型与原生模型混用；服务端 replay cache 可避免跨模型的 `INVALID_THOUGHT_SIGNATURE` 错误。
@@ -479,6 +481,13 @@ make cross              # 交叉编译发行版二进制 + SHA256SUMS.txt，输�
 - [G0-0000](https://github.com/G0-0000) — `add-provider` reasoning/effort flags ([PR #43](https://github.com/minhdevtry/agy-byom/pull/43)), label-keyed `customModels` for agy 1.5.30+ ([PR #49](https://github.com/minhdevtry/agy-byom/pull/49)) and extended OpenAI thinking efforts ([PR #44](https://github.com/minhdevtry/agy-byom/pull/44))
 - [merterenturkucu](https://github.com/merterenturkucu) — brand and provider icons in the model picker ([PR #81](https://github.com/minhdevtry/agy-byom/pull/81)); ChatGPT OAuth Fast mode ([PR #92](https://github.com/minhdevtry/agy-byom/pull/92))
 - [tutamdev](https://github.com/tutamdev) — Windows first-model fix and testing ([PR #93](https://github.com/minhdevtry/agy-byom/pull/93))
+- [enderzcx](https://github.com/enderzcx) — 超大 Cloud Code 请求体的流式转发 ([PR #104](https://github.com/minhdevtry/agy-byom/pull/104))
+- [niyyistorm](https://github.com/niyyistorm) — “Off”思考级别 ([PR #107](https://github.com/minhdevtry/agy-byom/pull/107))
+- [SUGirlBae](https://github.com/SUGirlBae) — 原生 Gemini 方言 ([PR #118](https://github.com/minhdevtry/agy-byom/pull/118))
+- [aabbfa](https://github.com/aabbfa) — API key 网关测试 ([PR #103](https://github.com/minhdevtry/agy-byom/pull/103))
+- [kang49](https://github.com/kang49) — Windows CA 证书包确认 ([PR #111](https://github.com/minhdevtry/agy-byom/pull/111))
+- [null000000000](https://github.com/null000000000) — Windows CA 证书包诊断 ([PR #98](https://github.com/minhdevtry/agy-byom/pull/98))
+- [Ming191](https://github.com/Ming191) — 嵌套工具 schema 修复 ([PR #133](https://github.com/minhdevtry/agy-byom/pull/133))
 - [JIUSHIQINGSHAN](https://github.com/JIUSHIQINGSHAN) — `HTTP_PROXY` upstream transport proposal and regression test ([PR #38](https://github.com/minhdevtry/agy-byom/pull/38))
 - [khoalx18](https://github.com/khoalx18) — OpenCode Go `MissingSessionID` diagnosis ([Issue #31](https://github.com/minhdevtry/agy-byom/issues/31))
 - [NVUAcademy](https://github.com/NVUAcademy) — Windows PowerShell 5.1 installer diagnosis ([Issue #34](https://github.com/minhdevtry/agy-byom/issues/34))

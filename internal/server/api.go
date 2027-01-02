@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -610,6 +611,7 @@ func resolveActionProvider(cfg config.Config, req providerActionReq) (config.Pro
 		prov.FastMode = saved.FastMode
 		prov.Models = append([]config.ModelConfig(nil), saved.Models...)
 	}
+	config.NormalizeGeminiNative(&prov)
 	if err := config.ValidateUpstreamURL(prov.BaseURL, cfg.Server.AllowInsecureLAN); err != nil {
 		return config.ProviderConfig{}, "", err
 	}
@@ -673,10 +675,13 @@ func (s *Server) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 		}
 		out := make([]map[string]any, 0, len(models))
 		for _, m := range models {
-			inputs := []string{"text"}
-			for _, in := range m.Inputs {
-				if strings.EqualFold(in, "IMAGE") {
-					inputs = append(inputs, "image")
+			inputs := config.DefaultInputs()
+			if len(m.Inputs) > 0 {
+				inputs = []string{"text"}
+				for _, in := range m.Inputs {
+					if strings.EqualFold(in, "IMAGE") {
+						inputs = append(inputs, "image")
+					}
 				}
 			}
 			reasoning := strings.Contains(strings.ToLower(m.ID), "claude") || m.ID == "auto"
@@ -755,6 +760,8 @@ type discoveredModel struct {
 func discoveryKind(prov config.ProviderConfig, u *url.URL) string {
 	identity := strings.ToLower(prov.ID + " " + u.Hostname())
 	switch {
+	case prov.API == "gemini-native":
+		return "gemini"
 	case strings.Contains(identity, "workers-ai") || strings.Contains(identity, "cloudflare") && strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/ai/v1"):
 		return "workers-ai"
 	case strings.Contains(identity, "dashscope"):
@@ -783,12 +790,17 @@ func discoveryURL(prov config.ProviderConfig) (*url.URL, string, error) {
 	if kind == "workers-ai" && strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/ai/v1") {
 		u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/v1") + "/models/search"
 	} else {
+		if base := strings.TrimRight(u.Path, "/"); kind == "gemini" && !strings.HasSuffix(base, "/v1beta") && !strings.HasSuffix(base, "/v1") {
+			u.Path = base + "/v1beta"
+		}
 		u, err = url.Parse(buildModelsListURL(u.String()))
 		if err != nil {
 			return nil, "", errors.New("invalid model discovery URL")
 		}
 	}
 	switch kind {
+	case "gemini":
+		query.Set("pageSize", "1000")
 	case "workers-ai":
 		query.Set("page", "1")
 		query.Set("per_page", "100")
@@ -887,6 +899,9 @@ func (s *Server) discoverProviderModels(ctx context.Context, cfg config.Config, 
 		newModels := 0
 		for _, raw := range entries {
 			m, ok := parseDiscoveredModel(raw, kind, isGoogleAI)
+			if kind == "gemini" {
+				m.ID, m.Name = strings.TrimPrefix(m.ID, "models/"), strings.TrimPrefix(m.Name, "models/")
+			}
 			if !ok || seenModels[m.ID] {
 				continue
 			}
@@ -911,7 +926,8 @@ func (s *Server) discoverProviderModels(ctx context.Context, cfg config.Config, 
 			u = nextURL
 			continue
 		}
-		if newModels == 0 {
+		// A Gemini page can hold only filtered-out models and still have a next one.
+		if newModels == 0 && kind != "gemini" {
 			break
 		}
 		query := u.Query()
@@ -925,7 +941,7 @@ func (s *Server) discoverProviderModels(ctx context.Context, cfg config.Config, 
 			query.Set("page", strconv.Itoa(page+1))
 		case "dashscope":
 			query.Set("page_no", strconv.Itoa(page+1))
-		case "fireworks":
+		case "fireworks", "gemini":
 			token := discoveryString(obj, "nextPageToken", "next_page_token")
 			if token == "" || seenTokens[token] {
 				return endpoint, models, nil
@@ -1049,12 +1065,27 @@ func (s *Server) enrichUnderSkySpecs(ctx context.Context, cfg config.Config, pro
 		}
 		if len(models[i].Inputs) == 0 && sp.vision != nil {
 			if *sp.vision {
-				models[i].Inputs = []string{"text", "image"}
+				models[i].Inputs = config.DefaultInputs()
 			} else {
 				models[i].Inputs = []string{"text"}
 			}
 		}
 	}
+}
+
+// discoveryVision reads a listing's yes/no image flag, when it has one.
+func discoveryVision(object map[string]any) (vision, known bool) {
+	if capabilities, ok := object["capabilities"].(map[string]any); ok {
+		if vision, known = capabilities["vision"].(bool); known {
+			return vision, true
+		}
+	}
+	for _, key := range []string{"supports_vision", "supports_image_input", "supports_image_in"} {
+		if vision, known = object[key].(bool); known {
+			return vision, true
+		}
+	}
+	return false, false
 }
 
 func discoveryString(object map[string]any, keys ...string) string {
@@ -1130,6 +1161,13 @@ func parseDiscoveredModel(raw any, kind string, isGoogleAI bool) (discoveredMode
 	if name == "" {
 		name = id
 	}
+	// Google's native listing says which methods a model serves (none for
+	// Interactions-API-only models) and omits "thinking" when it has none.
+	methods, hasMethods := object["supportedGenerationMethods"].([]any)
+	nativeListing := kind == "gemini" && (hasMethods || isGoogleAI)
+	if nativeListing && !slices.Contains(methods, any("generateContent")) {
+		return discoveredModel{}, false
+	}
 	model := discoveredModel{
 		ID: id, Name: name,
 		ContextWindow: discoveryInt(object, "contextWindow", "context_window", "context_length", "max_context_length", "inputTokenLimit"),
@@ -1186,6 +1224,12 @@ func parseDiscoveredModel(raw any, kind string, isGoogleAI bool) (discoveredMode
 			}
 		}
 	}
+	if vision, ok := discoveryVision(object); ok && len(model.Inputs) == 0 {
+		model.Inputs = []string{"text"}
+		if vision {
+			model.Inputs = config.DefaultInputs()
+		}
+	}
 	if price, ok := object["pricing"].(map[string]any); ok {
 		input, hasInput := discoveryNumber(price, "inputPerM", "input_per_million", "prompt_per_1m")
 		output, hasOutput := discoveryNumber(price, "outputPerM", "output_per_million", "completion_per_1m")
@@ -1213,6 +1257,11 @@ func parseDiscoveredModel(raw any, kind string, isGoogleAI bool) (discoveredMode
 				CacheCreatePerM: cacheCreate,
 			}
 		}
+	}
+	// A proxy may leave "thinking" out for every model, so only Google's
+	// omission means no.
+	if thinking, ok := object["thinking"].(bool); nativeListing && (ok || isGoogleAI) {
+		model.Reasoning = &thinking
 	}
 	if isGoogleAI && strings.Contains(strings.ToLower(model.ID), "gemini") {
 		if model.Reasoning == nil {
@@ -1351,10 +1400,14 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 	}
 	isCodex := ti != nil && ti.AuthMode == auth.AuthModeCodex
 
-	probeReasoning := false
+	// probeByModelID: the configured mode says nothing about Gemini, so the
+	// native dialect picks budget or level from the model ID, as the proxy does.
+	probeReasoning, probeBudgetThinking, probeByModelID := false, false, false
 	for _, m := range prov.Models {
 		if strings.EqualFold(m.ID, modelID) && m.Reasoning && !strings.EqualFold(m.Thinking.Mode, "off") {
 			probeReasoning = true
+			probeBudgetThinking = strings.EqualFold(m.Thinking.Mode, "enabled")
+			probeByModelID = m.Thinking.Mode == "" || strings.EqualFold(m.Thinking.Mode, "anthropic-adaptive")
 			break
 		}
 	}
@@ -1406,6 +1459,43 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 				}},
 			}}
 		}
+	case "gemini-native":
+		var uerr error
+		endpoint, uerr = buildGeminiNativeURL(provCopy.BaseURL, modelID, false)
+		if uerr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "providerId": prov.ID, "modelId": modelID, "error": uerr.Error()})
+			return
+		}
+		gReq := &protocol.GeminiRequest{Contents: []protocol.GeminiContent{{
+			Role:  "user",
+			Parts: []protocol.GeminiPart{{Text: "Reply with exactly: OK"}},
+		}}}
+		override := "off"
+		if probeReasoning {
+			override = "low"
+		}
+		probeModel := config.ModelConfig{
+			ID:            modelID,
+			Reasoning:     probeReasoning,
+			MaxTokens:     512,
+			DefaultMaxOut: 32,
+			Thinking:      config.ThinkingConfig{Mode: "gemini-level", DefaultLevel: "low"},
+		}
+		if probeBudgetThinking || probeByModelID && strings.Contains(strings.ToLower(modelID), "gemini-2.5") {
+			// Budget models reject thinkingLevel; the output cap must exceed the budget.
+			probeModel.Thinking = config.ThinkingConfig{Mode: "enabled", BudgetTokens: 1024}
+			probeModel.MaxTokens, probeModel.DefaultMaxOut = 2048, 1056
+		}
+		nReq, nerr := protocol.GeminiToGeminiNative(gReq, protocol.TranslateOptions{
+			Model:          probeModel,
+			EffortOverride: override,
+		})
+		if nerr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "providerId": prov.ID, "modelId": modelID, "error": nerr.Error()})
+			return
+		}
+		raw, _ := json.Marshal(nReq)
+		_ = json.Unmarshal(raw, &testPayload)
 	default:
 		endpoint = buildAnthropicMessagesURL(provCopy.BaseURL)
 		testPayload = map[string]any{
@@ -1459,38 +1549,59 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 			CompletionTokens int `json:"completion_tokens"`
 		} `json:"usage"`
 	}
-	if isSIWC && prov.API == "openai-responses" {
-		collected, cerr := protocol.CollectResponsesSSE(bytes.NewReader(respBody))
-		if cerr != nil {
+	var inTok, outTok int
+	if prov.API == "gemini-native" {
+		gResp, usage, perr := protocol.GeminiNativeUnaryToGemini(respBody, modelID)
+		if perr != nil {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":         false,
 				"providerId": prov.ID,
 				"modelId":    modelID,
 				"statusCode": statusCode,
 				"latencyMs":  latencyMs,
-				"error":      cerr.Error(),
+				"error":      redactProviderSecrets(perr.Error(), provCopy),
 			})
 			return
 		}
-		if collected != nil {
-			parsed.ID = collected.ID
-			parsed.ServiceTier = collected.ServiceTier
-			parsed.Model = collected.Model
-			if collected.Usage != nil {
-				parsed.Usage.InputTokens = collected.Usage.InputTokens
-				parsed.Usage.OutputTokens = collected.Usage.OutputTokens
-			}
+		if gResp != nil {
+			parsed.ID = gResp.ResponseID
 		}
+		inTok = usage.InputTokens + usage.CacheReadTokens
+		outTok = usage.OutputTokens
 	} else {
-		_ = json.Unmarshal(respBody, &parsed)
-	}
-	inTok := parsed.Usage.InputTokens
-	if inTok == 0 {
-		inTok = parsed.Usage.PromptTokens
-	}
-	outTok := parsed.Usage.OutputTokens
-	if outTok == 0 {
-		outTok = parsed.Usage.CompletionTokens
+		if isSIWC && prov.API == "openai-responses" {
+			collected, cerr := protocol.CollectResponsesSSE(bytes.NewReader(respBody))
+			if cerr != nil {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok":         false,
+					"providerId": prov.ID,
+					"modelId":    modelID,
+					"statusCode": statusCode,
+					"latencyMs":  latencyMs,
+					"error":      cerr.Error(),
+				})
+				return
+			}
+			if collected != nil {
+				parsed.ID = collected.ID
+				parsed.ServiceTier = collected.ServiceTier
+				parsed.Model = collected.Model
+				if collected.Usage != nil {
+					parsed.Usage.InputTokens = collected.Usage.InputTokens
+					parsed.Usage.OutputTokens = collected.Usage.OutputTokens
+				}
+			}
+		} else {
+			_ = json.Unmarshal(respBody, &parsed)
+		}
+		inTok = parsed.Usage.InputTokens
+		if inTok == 0 {
+			inTok = parsed.Usage.PromptTokens
+		}
+		outTok = parsed.Usage.OutputTokens
+		if outTok == 0 {
+			outTok = parsed.Usage.CompletionTokens
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1633,6 +1744,20 @@ func (s *Server) handleTestTools(w http.ResponseWriter, r *http.Request) {
 		rReq.ServiceTier = chatGPTTier(prov, modelID)
 		raw, _ := json.Marshal(rReq)
 		_ = json.Unmarshal(raw, &payloadMap)
+	case "gemini-native":
+		var uerr error
+		endpoint, uerr = buildGeminiNativeURL(provCopy.BaseURL, modelID, false)
+		if uerr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": uerr.Error()})
+			return
+		}
+		nReq, err := protocol.GeminiToGeminiNative(gReq, tOpts)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		raw, _ := json.Marshal(nReq)
+		_ = json.Unmarshal(raw, &payloadMap)
 	default:
 		endpoint = buildAnthropicMessagesURL(provCopy.BaseURL)
 		tOpts.OfficialAnthropic = isOfficialAnthropicBase(provCopy.BaseURL)
@@ -1689,6 +1814,8 @@ func (s *Server) handleTestTools(w http.ResponseWriter, r *http.Request) {
 				gResp, _, parseErr = protocol.ResponsesUnaryToGemini(&rResp, modelID, isSIWC || isOfficialOpenAIBase(provCopy.BaseURL))
 			}
 		}
+	case "gemini-native":
+		gResp, _, parseErr = protocol.GeminiNativeUnaryToGemini(respBody, modelID)
 	default:
 		var aResp protocol.AnthropicResponse
 		if parseErr = json.Unmarshal(respBody, &aResp); parseErr == nil {
@@ -1729,7 +1856,7 @@ func (s *Server) handleTestTools(w http.ResponseWriter, r *http.Request) {
 				return ""
 			}
 			if parseErr != nil {
-				return parseErr.Error()
+				return redactProviderSecrets(parseErr.Error(), provCopy)
 			}
 			return "upstream accepted request but did not emit a tool call"
 		}(),

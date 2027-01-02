@@ -39,6 +39,12 @@ function printNextSteps(log, pathResult, binDir) {
     log(`  PATH: left alone (${pathResult.detail}). Add ${binDir} to PATH to run \`agy-byom\` from a terminal.`);
   }
   log('Next:');
+  if (process.platform === 'android') {
+    log('  - Add a provider: `agy-byom presets`, then `agy-byom add-provider --help`.');
+    log('  - Run the gateway in its own Termux session: `agy-byom serve`.');
+    log('  - In another session: `agy-byom agy` (needs an agy CLI that runs on Termux).');
+    return;
+  }
   log('  - No provider yet? `agy-byom presets` lists ready-made ones, `agy-byom add-provider --help` shows how to add yours (or use BYOM Studio inside Antigravity).');
   log('  - Plain `agy` in a terminal needs the gateway environment: start it with `agy-byom agy`.');
   log('  - Check anytime that your models show up: `agy-byom verify`. Something wrong: `agy-byom fix`, then `agy-byom report`.');
@@ -74,7 +80,7 @@ async function main(argv) {
     const binaryOnly = rest.includes('--binary-only');
     const pathResult = binaryOnly ? null : ensureOnPath({ platform, vars: env, binDir });
     if (binaryOnly) return 0;
-    const status = runSetup(bin, run, console.log, { restart: !rest.includes('--no-restart') });
+    const status = runSetup(bin, run, console.log, { restart: platform !== 'android' && !rest.includes('--no-restart') });
     if (status === 0) printNextSteps(console.log, pathResult, binDir);
     return status;
   }

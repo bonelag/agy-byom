@@ -141,8 +141,13 @@ func TestModelIconDetailsAndCatalogInjection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("slug %q invalid base64: %v", slug, err)
 		}
-		if !strings.Contains(string(raw), "<svg") || strings.Contains(string(raw), "currentColor") {
+		svg := string(raw)
+		if !strings.Contains(svg, "<svg") || strings.Contains(svg, "currentColor") {
 			t.Fatalf("slug %q produced invalid or currentColor SVG", slug)
+		}
+		lower := strings.ToLower(svg)
+		if strings.Contains(lower, `fill="#ffffff"`) || strings.Contains(lower, `fill="#fff"`) || strings.Contains(lower, `fill="white"`) {
+			t.Fatalf("slug %q uses pure white fill which is invisible in Light Mode", slug)
 		}
 	}
 

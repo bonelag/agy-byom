@@ -76,6 +76,8 @@ Tải bản phát hành cho đúng hệ điều hành, **kiểm SHA-256**, cài 
 
 [Privacy policy](PRIVACY.md) · [Code signing policy](docs/CODE_SIGNING.md)
 
+Bản phát hành Windows hiện chưa được ký; SignPath đang xem xét cấu hình ký của dự án. Khi bắt đầu ký: Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
 ## Tổng quan
 
 **agy-byom là plugin độc lập cho Antigravity, sử dụng gateway cục bộ để kết nối App, IDE và CLI với các model của bạn.** Bạn có thể dùng model cục bộ hoặc tài khoản riêng như ChatGPT, Kiro, Anthropic và các endpoint tương thích OpenAI. Gateway thay đổi cấu hình endpoint và danh sách model, không sửa binary của Google. Mặc định gateway lắng nghe tại `127.0.0.1:24180` và chuyển request tới dịch vụ được chọn.
@@ -293,7 +295,7 @@ Gateway không cần lấy thông tin đăng nhập từ kho tài khoản Google
 
 ## Điểm nổi bật
 
-- **Mọi giao thức provider:** Anthropic Messages, OpenAI Chat Completions và OpenAI Responses, có prompt-cache breakpoint và hỗ trợ thinking.
+- **Mọi giao thức provider:** Anthropic Messages, OpenAI Chat Completions, OpenAI Responses và Gemini gốc (`gemini-native`), có prompt-cache breakpoint và hỗ trợ thinking. Audio đính kèm dùng được với model khai báo đầu vào `audio` qua Chat Completions (WAV, MP3), Gemini gốc (WAV, MP3, M4A, AAC, FLAC, Ogg, WebM và các loại khác) và đăng nhập ChatGPT (thêm MP4/M4A).
 - **Nhóm nhiều tài khoản ChatGPT** (Free, Plus, Pro): xoay vòng, tự cooldown khi gặp 429, thanh quota trực tiếp từng tài khoản.
 - **Kiro subscription:** đăng nhập qua trình duyệt hoặc dùng lại phiên có sẵn, xem credit trực tiếp.
 - **Orchestrator + Executor + `/swarm`:** trộn model của bạn với model gốc; bộ nhớ replay phía server tránh lỗi `INVALID_THOUGHT_SIGNATURE` giữa các model.
@@ -516,6 +518,13 @@ Muốn góp mặt? Đọc [Tự build từ mã nguồn & đóng góp](#tự-buil
 - [G0-0000](https://github.com/G0-0000) — cờ reasoning/effort cho `add-provider` ([PR #43](https://github.com/minhdevtry/agy-byom/pull/43)), `customModels` dạng object theo nhãn cho agy 1.5.30+ ([PR #49](https://github.com/minhdevtry/agy-byom/pull/49)) và các mức thinking OpenAI mở rộng ([PR #44](https://github.com/minhdevtry/agy-byom/pull/44))
 - [merterenturkucu](https://github.com/merterenturkucu) — icon thương hiệu và provider trong model picker ([PR #81](https://github.com/minhdevtry/agy-byom/pull/81)); ChatGPT OAuth Fast mode ([PR #92](https://github.com/minhdevtry/agy-byom/pull/92))
 - [tutamdev](https://github.com/tutamdev) — Windows first-model fix and testing ([PR #93](https://github.com/minhdevtry/agy-byom/pull/93))
+- [enderzcx](https://github.com/enderzcx) — stream body Cloud Code quá lớn ([PR #104](https://github.com/minhdevtry/agy-byom/pull/104))
+- [niyyistorm](https://github.com/niyyistorm) — mức thinking "Off" ([PR #107](https://github.com/minhdevtry/agy-byom/pull/107))
+- [SUGirlBae](https://github.com/SUGirlBae) — dialect Gemini gốc ([PR #118](https://github.com/minhdevtry/agy-byom/pull/118))
+- [aabbfa](https://github.com/aabbfa) — test gateway dùng API key ([PR #103](https://github.com/minhdevtry/agy-byom/pull/103))
+- [kang49](https://github.com/kang49) — xác nhận CA bundle trên Windows ([PR #111](https://github.com/minhdevtry/agy-byom/pull/111))
+- [null000000000](https://github.com/null000000000) — chẩn đoán CA bundle trên Windows ([PR #98](https://github.com/minhdevtry/agy-byom/pull/98))
+- [Ming191](https://github.com/Ming191) — sửa schema tool lồng nhau ([PR #133](https://github.com/minhdevtry/agy-byom/pull/133))
 - [JIUSHIQINGSHAN](https://github.com/JIUSHIQINGSHAN) — đề xuất cho transport upstream theo `HTTP_PROXY` và test hồi quy ([PR #38](https://github.com/minhdevtry/agy-byom/pull/38))
 - [khoalx18](https://github.com/khoalx18) — chẩn đoán lỗi `MissingSessionID` của OpenCode Go ([Issue #31](https://github.com/minhdevtry/agy-byom/issues/31))
 - [NVUAcademy](https://github.com/NVUAcademy) — chẩn đoán lỗi trình cài trên Windows PowerShell 5.1 ([Issue #34](https://github.com/minhdevtry/agy-byom/issues/34))

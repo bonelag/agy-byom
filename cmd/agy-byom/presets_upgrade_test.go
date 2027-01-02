@@ -162,7 +162,7 @@ func TestWorkersAICLIAccountID(t *testing.T) {
 	}
 }
 
-func TestPresetExplicitModelRemainsTextOnly(t *testing.T) {
+func TestPresetExplicitModelGetsDefaultInputs(t *testing.T) {
 	home := cliEnv(t)
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{"ok":true}`) }))
 	defer gateway.Close()
@@ -177,8 +177,8 @@ func TestPresetExplicitModelRemainsTextOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if store.Get().Providers[0].Models[0].SupportsMedia("image") {
-		t.Fatal("explicit model must not inherit image support")
+	if !store.Get().Providers[0].Models[0].SupportsMedia("image") {
+		t.Fatal("a model the preset does not describe takes the default text+image inputs")
 	}
 }
 

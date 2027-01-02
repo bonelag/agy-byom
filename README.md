@@ -56,6 +56,8 @@ npx -y agy-byom@latest install
 curl -fsSL https://raw.githubusercontent.com/minhdevtry/agy-byom/main/get.sh | bash
 ```
 
+**Termux (Android)** runs the gateway only, with no background service. See [docs/TERMUX.md](docs/TERMUX.md).
+
 **Windows** (recommended with Node.js 18+ — use `npx.cmd` so PowerShell does not block `npx.ps1` under `ExecutionPolicy`; works in both PowerShell and Command Prompt; AI agents pass `--no-restart`):
 
 ```powershell
@@ -75,6 +77,8 @@ curl.exe -fsSL https://raw.githubusercontent.com/minhdevtry/agy-byom/main/get.cm
 Downloads the release for your OS, **verifies its SHA-256**, sets up the background service and the Antigravity integration, and installs the plugin. **The npm installer also puts `agy-byom` on your PATH and reloads a running Antigravity for you** (`--no-restart` skips the reload). Run it again to update; your config is kept. Something off? `agy-byom verify`, then `agy-byom fix`, then `agy-byom report`.
 
 [Privacy policy](PRIVACY.md) · [Code signing policy](docs/CODE_SIGNING.md)
+
+Windows releases are not signed yet; SignPath is reviewing our setup. Once signing is active: Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
 
 ## What it does
 
@@ -293,7 +297,7 @@ The gateway does not need to extract credentials from Google account storage. Na
 
 ## Highlights
 
-- **Any provider protocol:** Anthropic Messages, OpenAI Chat Completions and OpenAI Responses, with prompt-cache breakpoints and thinking support.
+- **Any provider protocol:** Anthropic Messages, OpenAI Chat Completions, OpenAI Responses and native Gemini (`gemini-native`), with prompt-cache breakpoints and thinking support. Inline audio works on models that declare `audio` input over Chat Completions (WAV, MP3), native Gemini (WAV, MP3, M4A, AAC, FLAC, Ogg, WebM and others) and ChatGPT sign-in (also MP4/M4A).
 - **Multi-account ChatGPT pool** (Free, Plus, Pro): rotation, automatic 429 cooldown, live per-account quota bars.
 - **Kiro subscription:** browser sign-in or session reuse, live credit usage.
 - **Orchestrator + Executor + `/swarm`:** mix your models with native ones; a server-side replay cache avoids cross-model `INVALID_THOUGHT_SIGNATURE` errors.
@@ -516,6 +520,13 @@ Want to join them? Read [Build from source & contributing](#build-from-source--c
 - [G0-0000](https://github.com/G0-0000) — `add-provider` reasoning/effort flags ([PR #43](https://github.com/minhdevtry/agy-byom/pull/43)), label-keyed `customModels` for agy 1.5.30+ ([PR #49](https://github.com/minhdevtry/agy-byom/pull/49)) and extended OpenAI thinking efforts ([PR #44](https://github.com/minhdevtry/agy-byom/pull/44))
 - [merterenturkucu](https://github.com/merterenturkucu) — brand and provider icons in the model picker ([PR #81](https://github.com/minhdevtry/agy-byom/pull/81)); ChatGPT OAuth Fast mode ([PR #92](https://github.com/minhdevtry/agy-byom/pull/92))
 - [tutamdev](https://github.com/tutamdev) — Windows first-model fix and testing ([PR #93](https://github.com/minhdevtry/agy-byom/pull/93))
+- [enderzcx](https://github.com/enderzcx) — streaming oversized Cloud Code bodies ([PR #104](https://github.com/minhdevtry/agy-byom/pull/104))
+- [niyyistorm](https://github.com/niyyistorm) — "Off" thinking level ([PR #107](https://github.com/minhdevtry/agy-byom/pull/107))
+- [SUGirlBae](https://github.com/SUGirlBae) — native Gemini dialect ([PR #118](https://github.com/minhdevtry/agy-byom/pull/118))
+- [aabbfa](https://github.com/aabbfa) — API-key gateway tests ([PR #103](https://github.com/minhdevtry/agy-byom/pull/103))
+- [kang49](https://github.com/kang49) — Windows CA bundle confirmation ([PR #111](https://github.com/minhdevtry/agy-byom/pull/111))
+- [null000000000](https://github.com/null000000000) — Windows CA bundle diagnosis ([PR #98](https://github.com/minhdevtry/agy-byom/pull/98))
+- [Ming191](https://github.com/Ming191) — nested tool-schema fix ([PR #133](https://github.com/minhdevtry/agy-byom/pull/133))
 - [JIUSHIQINGSHAN](https://github.com/JIUSHIQINGSHAN) — `HTTP_PROXY` upstream transport proposal and regression test ([PR #38](https://github.com/minhdevtry/agy-byom/pull/38))
 - [khoalx18](https://github.com/khoalx18) — OpenCode Go `MissingSessionID` diagnosis ([Issue #31](https://github.com/minhdevtry/agy-byom/issues/31))
 - [NVUAcademy](https://github.com/NVUAcademy) — Windows PowerShell 5.1 installer diagnosis ([Issue #34](https://github.com/minhdevtry/agy-byom/issues/34))

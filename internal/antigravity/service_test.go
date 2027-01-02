@@ -633,6 +633,92 @@ func TestRestartServiceWindowsStartup(t *testing.T) {
 	}
 }
 
+func TestMigrateLegacyWindowsStartup(t *testing.T) {
+	setup := func(t *testing.T, vbs bool, runValue string) (*string, *[]string) {
+		t.Setenv("APPDATA", filepath.Join(t.TempDir(), "AppData"))
+		t.Setenv("AGY_BYOM_CONFIG_DIR", "")
+		if vbs {
+			p := legacyWindowsStartupVBSPath()
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte("legacy"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var started []string
+		mockWindowsStopAndStart(t,
+			func(int) error { return nil },
+			func(name string, args ...string) error {
+				started = append([]string{name}, args...)
+				return nil
+			},
+		)
+		return mockWindowsRunKey(t, runValue), &started
+	}
+	target := filepath.Join(t.TempDir(), "agy-byom.exe")
+
+	t.Run("v1.5.13 autostart moves to the Run key and restarts the target", func(t *testing.T) {
+		reg, started := setup(t, true, "")
+		if !serviceInstalledForOS("windows") {
+			t.Fatal("a legacy .vbs must count as installed")
+		}
+		if err := migrateLegacyWindowsStartup(target); err != nil {
+			t.Fatal(err)
+		}
+		if want := `"` + target + `" serve --supervise`; *reg != want {
+			t.Fatalf("Run key = %q, want %q", *reg, want)
+		}
+		if hasLegacyWindowsStartupVBS() {
+			t.Fatal("legacy .vbs should be removed")
+		}
+		if len(*started) != 0 {
+			t.Fatalf("migration must not start anything, started %q", *started)
+		}
+		if ok, err := restartServiceForOS("windows"); !ok || err != nil {
+			t.Fatalf("restart = (%v, %v)", ok, err)
+		}
+		if want := []string{target, "serve", "--supervise"}; !reflect.DeepEqual(*started, want) {
+			t.Fatalf("started = %q, want %q", *started, want)
+		}
+	})
+
+	t.Run("no autostart stays that way", func(t *testing.T) {
+		reg, started := setup(t, false, "")
+		if err := migrateLegacyWindowsStartup(target); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := restartServiceForOS("windows"); ok || err != nil {
+			t.Fatalf("restart = (%v, %v), want (false, nil)", ok, err)
+		}
+		if *reg != "" || len(*started) != 0 {
+			t.Fatalf("Run key = %q, started = %q", *reg, *started)
+		}
+	})
+
+	t.Run("existing Run value is kept", func(t *testing.T) {
+		reg, _ := setup(t, true, "custom")
+		if err := migrateLegacyWindowsStartup(target); err != nil {
+			t.Fatal(err)
+		}
+		if *reg != "custom" || !hasLegacyWindowsStartupVBS() {
+			t.Fatalf("Run key = %q, vbs present = %v", *reg, hasLegacyWindowsStartupVBS())
+		}
+	})
+
+	t.Run("failed Run key write keeps the .vbs", func(t *testing.T) {
+		setup(t, true, "")
+		sentinel := errors.New("access denied")
+		writeWindowsRunKey = func(string) error { return sentinel }
+		if err := migrateLegacyWindowsStartup(target); !errors.Is(err, sentinel) {
+			t.Fatalf("err = %v, want %v", err, sentinel)
+		}
+		if !hasLegacyWindowsStartupVBS() {
+			t.Fatal("legacy .vbs must survive a failed migration")
+		}
+	})
+}
+
 func TestServiceInstalledForOS(t *testing.T) {
 	home := t.TempDir()
 	setServiceTestHome(t, home)

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -160,40 +161,71 @@ func isCloudCodeGenerationRequest(r *http.Request) bool {
 	return false
 }
 
+var (
+	// passthroughBufferLimit caps how much of an upstream passthrough request is
+	// buffered in memory for thought-signature sanitization and multi-upstream
+	// retry. Larger requests stream to the primary upstream without truncation;
+	// generation requests are scrubbed on the way by signatureScrubReader.
+	passthroughBufferLimit int64 = 256 << 20
+	// sanitizeMaxRequestBytes caps in-memory gzip decompression when checking
+	// for proxy-synthetic thought signatures. Larger bodies are streamed.
+	sanitizeMaxRequestBytes int64 = 256 << 20
+	// sanitizeParseMaxBytes caps the body parsed into a JSON tree, which costs
+	// many times its size. Larger ones are scrubbed as a byte stream.
+	sanitizeParseMaxBytes = 32 << 20
+)
+
 // sanitizeCloudCodeRequestBody strips only signatures that this proxy itself
 // encoded. All parse/decompression failures fail open and preserve the input.
-func sanitizeCloudCodeRequestBody(raw []byte, contentEncoding string) (out []byte, strippedEncoding bool, modified bool) {
+// tooLarge reports a gzip body that expands past sanitizeMaxRequestBytes and so
+// was not inspected.
+func sanitizeCloudCodeRequestBody(raw []byte, contentEncoding string) (out []byte, strippedEncoding, modified, tooLarge bool) {
 	isGzip := strings.EqualFold(strings.TrimSpace(contentEncoding), "gzip")
 	if !isGzip && !bytes.Contains(raw, []byte("thoughtSignature")) && !bytes.Contains(raw, []byte("thought_signature")) {
-		return raw, false, false
+		return raw, false, false, false
 	}
 
 	decoded := raw
 	if isGzip {
 		gz, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {
-			return raw, false, false
+			return raw, false, false, false
 		}
-		const maxRequestBytes = 32 << 20
-		decoded, err = io.ReadAll(io.LimitReader(gz, maxRequestBytes+1))
+		decoded, err = io.ReadAll(io.LimitReader(gz, sanitizeMaxRequestBytes+1))
 		closeErr := gz.Close()
-		if err != nil || closeErr != nil || len(decoded) > maxRequestBytes {
-			return raw, false, false
+		if int64(len(decoded)) > sanitizeMaxRequestBytes {
+			return raw, false, false, true
 		}
+		if err != nil || closeErr != nil {
+			return raw, false, false, false
+		}
+	}
+
+	if !bytes.Contains(decoded, []byte("thoughtSignature")) && !bytes.Contains(decoded, []byte("thought_signature")) {
+		return raw, false, false, false
+	}
+	if len(decoded) > sanitizeParseMaxBytes {
+		scrubber := newSignatureScrubReader(bytes.NewReader(decoded))
+		var scrubbed bytes.Buffer
+		scrubbed.Grow(len(decoded) + signatureScrubWindow)
+		if _, err := scrubbed.ReadFrom(scrubber); err != nil || !scrubber.modified {
+			return raw, false, false, false
+		}
+		return scrubbed.Bytes(), isGzip, true, false
 	}
 
 	var doc any
 	if err := json.Unmarshal(decoded, &doc); err != nil {
-		return raw, false, false
+		return raw, false, false, false
 	}
 	if !sanitizeCloudCodeValue(doc) {
-		return raw, false, false
+		return raw, false, false, false
 	}
 	out, err := json.Marshal(doc)
 	if err != nil {
-		return raw, false, false
+		return raw, false, false, false
 	}
-	return out, isGzip, true
+	return out, isGzip, true, false
 }
 
 func sanitizeCloudCodeValue(value any) bool {
@@ -301,7 +333,9 @@ func (s *Server) proxyUpstreamAndMutateJSON(
 	}
 
 	var doc map[string]any
-	if err := json.Unmarshal(rawBody, &doc); err != nil {
+	// A JSON "null" decodes without error into a nil map, which mutate cannot write to.
+	if err := json.Unmarshal(rawBody, &doc); err != nil || doc == nil {
+		log.Printf("[cloudcode] warning: %s answered 200 without a JSON object (content-type %q, %d bytes); forwarded unchanged, no BYOM entries added", r.URL.Path, resp.Header.Get("Content-Type"), len(rawBody))
 		copyResponseHeaders(w.Header(), resp.Header, true)
 		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 		w.WriteHeader(http.StatusOK)
@@ -323,24 +357,41 @@ func (s *Server) proxyUpstreamAndMutateJSON(
 }
 
 func (s *Server) handleUpstreamPassthrough(w http.ResponseWriter, r *http.Request, upstreams []string, trackPreferred bool) {
-	reqBody, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+	reqBody, err := io.ReadAll(io.LimitReader(r.Body, passthroughBufferLimit+1))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request"})
 		return
 	}
 
 	forwardRequest := r
-	if isCloudCodeGenerationRequest(r) {
-		var strippedEncoding bool
-		reqBody, strippedEncoding, _ = sanitizeCloudCodeRequestBody(reqBody, r.Header.Get("Content-Encoding"))
+	generation := isCloudCodeGenerationRequest(r)
+	stream := int64(len(reqBody)) > passthroughBufferLimit
+	if generation && !stream {
+		sanitized, strippedEncoding, _, tooLarge := sanitizeCloudCodeRequestBody(reqBody, r.Header.Get("Content-Encoding"))
+		reqBody, stream = sanitized, tooLarge
 		if strippedEncoding {
 			forwardRequest = r.Clone(r.Context())
-			forwardRequest.Header = r.Header.Clone()
 			forwardRequest.Header.Del("Content-Encoding")
 		}
 	}
 
-	resp, usedUpstream, err := s.doUpstreamRequest(forwardRequest, upstreams, reqBody, true)
+	var resp *http.Response
+	var usedUpstream string
+	if stream {
+		// Stream oversized passthrough payloads straight to the primary upstream
+		// so native requests are never silently truncated into invalid JSON.
+		var streamBody io.Reader = io.MultiReader(bytes.NewReader(reqBody), r.Body)
+		if generation {
+			forwardRequest, streamBody, err = scrubbedStreamRequest(r, streamBody)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid gzip request body"})
+				return
+			}
+		}
+		resp, usedUpstream, err = s.doUpstreamStreamRequest(forwardRequest, upstreams, streamBody, true)
+	} else {
+		resp, usedUpstream, err = s.doUpstreamRequest(forwardRequest, upstreams, reqBody, true)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "upstream error: " + err.Error()})
 		return
@@ -370,6 +421,48 @@ func (s *Server) handleUpstreamPassthrough(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+}
+
+// scrubbedStreamRequest wraps an oversized generation body so synthetic thought
+// signatures are removed in flight. The rewritten body is sent decompressed with
+// an unknown length. Encodings other than gzip and identity pass through as is.
+func scrubbedStreamRequest(r *http.Request, body io.Reader) (*http.Request, io.Reader, error) {
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))) {
+	case "", "identity":
+	case "gzip":
+		gz, err := gzip.NewReader(body)
+		if err != nil {
+			return nil, nil, err
+		}
+		body = gz
+	default:
+		return r, body, nil
+	}
+	forward := r.Clone(r.Context())
+	forward.Header.Del("Content-Encoding")
+	forward.ContentLength = -1
+	return forward, newSignatureScrubReader(body), nil
+}
+
+func (s *Server) doUpstreamStreamRequest(r *http.Request, upstreams []string, body io.Reader, preserveEncoding bool) (*http.Response, string, error) {
+	if len(upstreams) == 0 {
+		return nil, "", http.ErrNoLocation
+	}
+	base := upstreams[0]
+	targetURL := base + r.URL.RequestURI()
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, body)
+	if err != nil {
+		return nil, "", err
+	}
+	if r.ContentLength > 0 {
+		req.ContentLength = r.ContentLength
+	}
+	copyForwardHeaders(req.Header, r.Header, preserveEncoding)
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	return resp, base, nil
 }
 
 func (s *Server) doUpstreamRequest(r *http.Request, upstreams []string, body []byte, preserveEncoding bool) (*http.Response, string, error) {
@@ -683,7 +776,6 @@ func populateBYOMCatalog(
 			var variantKeys []string
 			var variantSuffixes []string
 			defaultIdx := -1
-			highIdx := -1
 			for _, lvl := range levels {
 				modelURL, safe := catalogModelURL(index, cfg, p.ID, wireID, m, lvl.suffix)
 				if !safe {
@@ -703,20 +795,13 @@ func populateBYOMCatalog(
 				if lvl.suffix == wantDefault {
 					defaultIdx = idx
 				}
-				if lvl.suffix == "high" {
-					highIdx = idx
-				}
 				groupLevels = append(groupLevels, map[string]any{
 					"thinkingSuffix":      lvl.suffix,
 					"thinkingDisplayName": lvl.display,
 				})
 			}
 			if defaultIdx < 0 {
-				if highIdx >= 0 {
-					defaultIdx = highIdx
-				} else if len(variantKeys) > 0 {
-					defaultIdx = 0
-				}
+				defaultIdx = slices.Index(variantSuffixes, fallbackThinkingSuffix(variantSuffixes))
 			}
 			defaultSuffix := ""
 			if defaultIdx >= 0 {
@@ -1193,6 +1278,8 @@ func pickDisplayThinkingLevels(m config.ModelConfig) []thinkingLevelSpec {
 		return nil
 	}
 	want := []thinkingLevelSpec{
+		{suffix: "off", display: "Off", levelNum: 0},
+		{suffix: "minimal", display: "Minimal", levelNum: 1},
 		{suffix: "low", display: "Low", levelNum: 1},
 		{suffix: "medium", display: "Medium", levelNum: 2},
 		{suffix: "high", display: "High", levelNum: 3},
@@ -1212,6 +1299,11 @@ func pickDisplayThinkingLevels(m config.ModelConfig) []thinkingLevelSpec {
 	}
 	var out []thinkingLevelSpec
 	for _, spec := range want {
+		// "minimal" is listed only next to "off", so that Off has an
+		// alternative to be picked against.
+		if spec.suffix == "minimal" && !supported["off"] {
+			continue
+		}
 		if supported[spec.suffix] {
 			out = append(out, spec)
 		}
@@ -1247,15 +1339,32 @@ func resolveFlatThinkingSuffix(m config.ModelConfig, levels []thinkingLevelSpec)
 	if len(levels) == 1 {
 		return levels[0].suffix
 	}
-	for _, lvl := range levels {
-		if lvl.suffix == "high" {
-			return "high"
-		}
+	suffixes := make([]string, len(levels))
+	for i, lvl := range levels {
+		suffixes[i] = lvl.suffix
 	}
-	if len(levels) > 0 {
-		return levels[0].suffix
+	if suffix := fallbackThinkingSuffix(suffixes); suffix != "" {
+		return suffix
 	}
 	return "high"
+}
+
+// fallbackThinkingSuffix picks the default level when the configured one is not
+// usable: "high", else the first level that keeps thinking above "minimal",
+// else "minimal". "off" wins only when nothing else is listed, so declaring it
+// never turns thinking off by itself.
+func fallbackThinkingSuffix(suffixes []string) string {
+	if slices.Contains(suffixes, "high") {
+		return "high"
+	}
+	for _, skip := range [][]string{{"off", "minimal"}, {"off"}, nil} {
+		for _, suffix := range suffixes {
+			if !slices.Contains(skip, suffix) {
+				return suffix
+			}
+		}
+	}
+	return ""
 }
 
 func thinkingLevelNumForSuffix(suffix string) int {
@@ -1277,6 +1386,22 @@ func byomDefaultThinkingLevelNum(m config.ModelConfig) int {
 	return thinkingLevelNumForSuffix(resolveFlatThinkingSuffix(m, pickDisplayThinkingLevels(m)))
 }
 
+// catalogAudioMIMETypes lists the audio types that reach upstream for an entry:
+// through its own provider dialect, or else through the multimodal reroute target's.
+func catalogAudioMIMETypes(p config.ProviderConfig, m config.ModelConfig, cfg config.Config) []string {
+	if !m.SupportsMedia("audio") {
+		if !cfg.Routing.MultimodalAutoRoute {
+			return nil
+		}
+		target, ok := router.NewModelIndex(cfg).ResolveExplicit(cfg.Routing.MultimodalModel)
+		if !ok || !target.Model.SupportsMedia("audio") {
+			return nil
+		}
+		p = target.Provider
+	}
+	return protocol.AudioInputMIMETypes(p.API, p.AuthType)
+}
+
 func buildCatalogModelEntry(slot string, modelURL string, p config.ProviderConfig, m config.ModelConfig, cfg config.Config, displayName string, thinkingLevel int, checkpointerTemplate map[string]any) map[string]any {
 	supportsImg := m.SupportsMedia("image") || cfg.Routing.MultimodalAutoRoute
 	supportsVid := m.SupportsMedia("video") || cfg.Routing.MultimodalAutoRoute
@@ -1289,6 +1414,9 @@ func buildCatalogModelEntry(slot string, modelURL string, p config.ProviderConfi
 		mimeTypes["image/jpeg"] = true
 		mimeTypes["image/webp"] = true
 		mimeTypes["image/gif"] = true
+	}
+	for _, mime := range catalogAudioMIMETypes(p, m, cfg) {
+		mimeTypes[mime] = true
 	}
 	if supportsVid {
 		mimeTypes["video/mp4"] = true

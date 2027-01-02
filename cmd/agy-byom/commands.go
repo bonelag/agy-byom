@@ -249,7 +249,7 @@ func cmdAddProvider(args []string) error {
 	presetFlag := fs.String("preset", "", "Provider preset (for example: anthropic, openai, nvidia, mistral, ollama)")
 	idFlag := fs.String("id", "", "Provider ID")
 	nameFlag := fs.String("name", "", "Display name")
-	apiFlag := fs.String("api", "", "API dialect: anthropic-messages | openai-compatible | openai-responses | kiro")
+	apiFlag := fs.String("api", "", "API dialect: anthropic-messages | openai-compatible | openai-responses | gemini-native | kiro")
 	authFlag := fs.String("auth", "", "Auth type: apiKey | bearer | none | chatgpt-oauth")
 	baseURLFlag := fs.String("base-url", "", "Provider base URL")
 	accountIDFlag := fs.String("account-id", "", "Provider account ID (required for Workers AI)")
@@ -263,7 +263,7 @@ func cmdAddProvider(args []string) error {
 	reasoningFlag := fs.String("reasoning", "", "Reasoning support: auto|on|off (default: auto)")
 	effortsFlag := fs.String("efforts", "", "Comma-separated thinking levels: minimal,low,medium,high,xhigh,max,ultra")
 	defaultEffortFlag := fs.String("default-effort", "", "Default thinking level (must be in --efforts when set)")
-	thinkingModeFlag := fs.String("thinking-mode", "", "Thinking mode: enabled|off|anthropic-adaptive")
+	thinkingModeFlag := fs.String("thinking-mode", "", "Thinking mode: enabled|off|anthropic-adaptive|gemini-level")
 	hiddenFlag := fs.Bool("hidden", false, "Keep the models routable but hide them from the Antigravity picker")
 	syncFlag := fs.Bool("sync", false, "Apply Antigravity sync after saving")
 	jsonOut := fs.Bool("json", false, "Emit JSON output")
@@ -315,7 +315,7 @@ func cmdAddProvider(args []string) error {
 		authType = p.AuthType
 	}
 	if authType == "" {
-		if api == "anthropic-messages" {
+		if api == "anthropic-messages" || api == "gemini-native" {
 			authType = "apiKey"
 		} else {
 			authType = "bearer"
@@ -380,20 +380,14 @@ func cmdAddProvider(args []string) error {
 		return fail(fmt.Errorf("--default-effort %q needs --efforts that includes it (default efforts are low,medium,high)", defaultEffort))
 	}
 	thinkingMode := strings.ToLower(strings.TrimSpace(*thinkingModeFlag))
-	if thinkingMode != "" && thinkingMode != "enabled" && thinkingMode != "off" && thinkingMode != "anthropic-adaptive" {
-		return fail(fmt.Errorf("--thinking-mode must be enabled, off or anthropic-adaptive (got %q)", *thinkingModeFlag))
+	if thinkingMode != "" && thinkingMode != "enabled" && thinkingMode != "off" && thinkingMode != "anthropic-adaptive" && thinkingMode != "gemini-level" {
+		return fail(fmt.Errorf("--thinking-mode must be enabled, off, anthropic-adaptive or gemini-level (got %q)", *thinkingModeFlag))
 	}
 
 	if reasoningMode == "off" && (len(efforts) > 0 || defaultEffort != "" || thinkingMode != "") {
 		return fail(errors.New("--efforts/--default-effort/--thinking-mode require reasoning support (drop --reasoning off)"))
 	}
 
-	modelSupplied := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "model" {
-			modelSupplied = true
-		}
-	})
 	modelRaw := strings.TrimSpace(*modelFlag)
 	if modelRaw == "" {
 		modelRaw = presetModel.ID
@@ -435,6 +429,9 @@ func cmdAddProvider(args []string) error {
 			}
 		}
 		reasoning := presetModel.Reasoning || api == "anthropic-messages" || api == "openai-responses"
+		if api == "gemini-native" {
+			reasoning = config.GeminiModelThinks(mid)
+		}
 		switch reasoningMode {
 		case "on":
 			reasoning = true
@@ -450,7 +447,7 @@ func cmdAddProvider(args []string) error {
 			Name:          mid,
 			Enabled:       true,
 			Hidden:        *hiddenFlag,
-			Inputs:        []string{"text"},
+			Inputs:        config.DefaultInputs(),
 			Reasoning:     reasoning,
 			ContextWindow: ctxWin,
 			MaxTokens:     maxOut,
@@ -458,12 +455,19 @@ func cmdAddProvider(args []string) error {
 			SupportsTools: true,
 			Roles:         roles,
 		}
-		if !modelSupplied && len(presetModel.Inputs) > 0 {
+		if mid == presetModel.ID && len(presetModel.Inputs) > 0 {
 			mc.Inputs = append([]string(nil), presetModel.Inputs...)
 		}
 		if mc.Reasoning {
+			defaultMode := "anthropic-adaptive"
+			if api == "gemini-native" {
+				defaultMode = "gemini-level"
+				if strings.Contains(strings.ToLower(mid), "gemini-2.5") {
+					defaultMode = "enabled" // 2.5 takes thinkingBudget
+				}
+			}
 			mc.Thinking = config.ThinkingConfig{
-				Mode:         "anthropic-adaptive",
+				Mode:         defaultMode,
 				Efforts:      []string{"low", "medium", "high"},
 				DefaultLevel: "high",
 			}
@@ -525,6 +529,7 @@ func cmdAddProvider(args []string) error {
 		return fail(err)
 	}
 	if saved != nil {
+		keepSavedInputs(prov.Models, saved.Models)
 		if config.SameBaseURLOrigin(prov.BaseURL, saved.BaseURL) {
 			prov.CustomHeaders = saved.CustomHeaders
 		}
@@ -645,6 +650,18 @@ func probeLocalRuntimesDirect() []localDetected {
 	return out
 }
 
+// keepSavedInputs keeps what the vault already says each model accepts, so
+// adding a model again does not tick image after the user unticked it.
+func keepSavedInputs(models, saved []config.ModelConfig) {
+	for i := range models {
+		for _, old := range saved {
+			if old.ID == models[i].ID && len(old.Inputs) > 0 {
+				models[i].Inputs = append([]string(nil), old.Inputs...)
+			}
+		}
+	}
+}
+
 func cmdDetectLocal(args []string) error {
 	fs := flag.NewFlagSet("detect-local", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "Path to config.json vault")
@@ -672,7 +689,7 @@ func cmdDetectLocal(args []string) error {
 					Alias:         config.SanitizeModelAlias(mid),
 					Name:          mid,
 					Enabled:       true,
-					Inputs:        []string{"text"},
+					Inputs:        config.DefaultInputs(),
 					ContextWindow: 128000,
 					MaxTokens:     16384,
 					DefaultMaxOut: 8192,
@@ -693,6 +710,7 @@ func cmdDetectLocal(args []string) error {
 			updated := false
 			for i := range cfg.Providers {
 				if cfg.Providers[i].ID == rt.ID {
+					keepSavedInputs(prov.Models, cfg.Providers[i].Models)
 					cfg.Providers[i] = prov
 					updated = true
 					break
@@ -1195,7 +1213,7 @@ func cmdChatGPT(args []string) error {
 				}
 				inputs := m.Inputs
 				if len(inputs) == 0 {
-					inputs = []string{"text", "image"}
+					inputs = config.DefaultInputs()
 				}
 				models = append(models, config.ModelConfig{
 					ID: m.ID, Alias: config.SanitizeModelAlias(m.ID), Name: m.Name, Enabled: true,

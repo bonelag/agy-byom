@@ -2,6 +2,7 @@ package antigravity
 
 import (
 	"errors"
+	"maps"
 	"reflect"
 	"runtime"
 	"strings"
@@ -348,5 +349,70 @@ func TestTestBinaryNeverTouchesRealUserEnv(t *testing.T) {
 	}
 	if err := writeWinEnv([]winEnvChange{{Name: "CLOUD_CODE_URL"}}); err != nil {
 		t.Fatalf("a test binary's writes must go nowhere: %v", err)
+	}
+}
+
+// A second `agy-byom serve` (other port or config dir, or opted out) must not
+// repoint or remove the variables of a gateway that is still running.
+func TestSecondGatewayLeavesRunningGatewaysUserEnv(t *testing.T) {
+	const otherBase = "http://127.0.0.1:24999"
+	for _, optOut := range []string{"", "1"} {
+		t.Run("optOut="+optOut, func(t *testing.T) {
+			t.Setenv("AGY_BYOM_ENABLE_USER_ENV", "1")
+			user := map[string]string{}
+			writes := fakeWinEnv(t, user)
+			running := map[string]bool{testBase: true}
+			old := gatewayAnswers
+			t.Cleanup(func() { gatewayAnswers = old })
+			gatewayAnswers = func(base string) bool { return running[base] }
+
+			if _, err := syncWindowsUserEnv(testBase, true); err != nil {
+				t.Fatal(err)
+			}
+			want := maps.Clone(user)
+
+			t.Setenv("AGY_BYOM_NO_USER_ENV", optOut)
+			other := config.DefaultConfig()
+			other.Server.Port = 24999
+			release, err := claimWinEnv(other)
+			if err != nil || !reflect.DeepEqual(user, want) {
+				t.Fatalf("a second serve changed the running gateway's variables: %v %v", user, err)
+			}
+			// Its sync, with its own gateway up or down.
+			for _, up := range []bool{true, false} {
+				if _, err := syncWindowsUserEnv(otherBase, up); err != nil || !reflect.DeepEqual(user, want) {
+					t.Fatalf("a second sync (up=%v) changed them: %v %v", up, user, err)
+				}
+			}
+			release()
+			if !reflect.DeepEqual(user, want) || *writes != 1 {
+				t.Fatalf("stopping the second gateway changed them: writes=%d %v", *writes, user)
+			}
+
+			// Once that gateway is gone its values are stale and may be replaced or removed.
+			running[testBase] = false
+			if _, err := syncWindowsUserEnv(otherBase, true); err != nil {
+				t.Fatal(err)
+			}
+			if optOut == "" && user["CLOUD_CODE_URL"] != otherBase || optOut == "1" && len(user) != 0 {
+				t.Fatalf("stale values must be taken over: %v", user)
+			}
+		})
+	}
+}
+
+// `agy-byom uninstall` and `sync-antigravity --remove` stay unconditional.
+func TestExplicitRemoveIgnoresRunningGateway(t *testing.T) {
+	t.Setenv("AGY_BYOM_ENABLE_USER_ENV", "1")
+	user := map[string]string{}
+	fakeWinEnv(t, user)
+	old := gatewayAnswers
+	t.Cleanup(func() { gatewayAnswers = old })
+	gatewayAnswers = func(string) bool { return true }
+	if _, err := syncWindowsUserEnv(testBase, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncWindowsUserEnv("", false); err != nil || len(user) != 0 {
+		t.Fatalf("remove must take everything out: %v %v", user, err)
 	}
 }

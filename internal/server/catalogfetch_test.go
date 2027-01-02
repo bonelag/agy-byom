@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,14 +16,19 @@ import (
 
 func newCatalogFetchServer(t *testing.T, upstreamStatus int) *httptest.Server {
 	t.Helper()
-	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return newCatalogServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if upstreamStatus != http.StatusOK {
 			http.Error(w, "nope", upstreamStatus)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"models":{"gemini-4-neon-high":{"model":"MODEL_PLACEHOLDER_M1","displayName":"Gemini 4 Neon (High)"}},"groupedModels":{"gemini-4-neon":{"displayName":"Gemini 4 Neon","supportedThinkingLevels":[{"thinkingSuffix":"high","thinkingDisplayName":"High"}]}},"agentModelSorts":[{"displayName":"Recommended","groups":[{"displayName":"Models","modelIds":["gemini-4-neon-high"]}]}]}`))
-	}))
+	})
+}
+
+func newCatalogServer(t *testing.T, upstream http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	mock := httptest.NewServer(upstream)
 	t.Cleanup(mock.Close)
 
 	dir := t.TempDir()
@@ -133,3 +139,25 @@ func TestCatalogFetchLogIsBounded(t *testing.T) {
 }
 
 func timeNowForTest(i int) time.Time { return time.Unix(1_800_000_000+int64(i), 0) }
+
+// A 200 that is not a JSON object is forwarded as is and recorded with nothing
+// added. "null" used to panic on a write to a nil map.
+func TestCatalogNonObjectResponseIsForwarded(t *testing.T) {
+	for _, body := range []string{"null", "", "[]", "<html></html>"} {
+		ts := newCatalogServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(body))
+		})
+		resp, err := http.Post(ts.URL+"/v1internal:fetchAvailableModels", "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatalf("body %q: %v", body, err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || string(got) != body {
+			t.Fatalf("body %q: status %d, got %q, err %v", body, resp.StatusCode, got, err)
+		}
+		if f := getCatalogFetches(t, ts.URL).Fetches; len(f) != 1 || f[0].InjectedModels != 0 {
+			t.Fatalf("body %q: unexpected record %+v", body, f)
+		}
+	}
+}

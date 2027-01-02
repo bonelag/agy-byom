@@ -21,6 +21,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"time"
+
+	"agy-byom/internal/termux"
 )
 
 // LocalCertPaths holds the generated loopback TLS material and combined CA bundle.
@@ -237,6 +239,8 @@ func readSystemCABundle(excludePath string) []byte {
 		candidates = append(candidates, envPath)
 	}
 	candidates = append(candidates, systemCABundleCandidates...)
+	// Termux, when SSL_CERT_FILE already names our own bundle.
+	candidates = append(candidates, termux.CABundle())
 	for _, p := range candidates {
 		if p == "" || p == excludePath {
 			continue

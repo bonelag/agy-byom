@@ -336,7 +336,7 @@ func TestSanitizeCloudCodeRequestBody(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, stripped, modified := sanitizeCloudCodeRequestBody([]byte(tt.body), "")
+			out, stripped, modified, _ := sanitizeCloudCodeRequestBody([]byte(tt.body), "")
 			if stripped || !modified {
 				t.Fatalf("want modified without stripping encoding; got stripped=%v modified=%v", stripped, modified)
 			}
@@ -355,12 +355,12 @@ func TestSanitizeCloudCodeRequestBody(t *testing.T) {
 
 func TestSanitizeCloudCodeRequestBodyPreservesNativeSignatureAndFastPath(t *testing.T) {
 	raw := []byte(` { "parts" : [{"thoughtSignature":"native-google-signature"}] } `)
-	out, stripped, modified := sanitizeCloudCodeRequestBody(raw, "")
+	out, stripped, modified, _ := sanitizeCloudCodeRequestBody(raw, "")
 	if stripped || modified || string(out) != string(raw) {
 		t.Fatalf("native or unchanged body should be forwarded byte-for-byte: stripped=%v modified=%v out=%q", stripped, modified, out)
 	}
 	plain := []byte(`{"prompt":"no signature"}`)
-	out, stripped, modified = sanitizeCloudCodeRequestBody(plain, "")
+	out, stripped, modified, _ = sanitizeCloudCodeRequestBody(plain, "")
 	if stripped || modified || string(out) != string(plain) {
 		t.Fatalf("signature-free fast path changed body: stripped=%v modified=%v out=%q", stripped, modified, out)
 	}
@@ -416,6 +416,66 @@ func TestCloudCodeGzipGenerationRequestSanitizedAndEncodingRemoved(t *testing.T)
 	}
 	if bytes.Contains(upstreamBody, []byte(synthetic)) || !bytes.Contains(upstreamBody, []byte("c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=")) {
 		t.Fatalf("upstream body wasn't sanitized: %s", upstreamBody)
+	}
+}
+
+func TestHandleUpstreamPassthroughStreamsOversizedBodyWithoutTruncation(t *testing.T) {
+	origLimit := passthroughBufferLimit
+	passthroughBufferLimit = 64
+	t.Cleanup(func() { passthroughBufferLimit = origLimit })
+
+	var received []byte
+	var gotContentLen int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var err error
+		received, err = io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		gotContentLen = r.ContentLength
+		if !json.Valid(received) {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	store, err := config.NewStore(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	srv := New(store, telemetry.NewStore(filepath.Join(dir, "data")))
+	srv.cloudCode.overrideURL = upstream.URL
+
+	payload := []byte(`{"request":{"contents":[{"parts":[{"text":"` + strings.Repeat("a", 512) + `"}]}]}}`)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1internal:streamGenerateContent?alt=sse", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected 200 for oversized streaming passthrough, got %d: %s", resp.StatusCode, body)
+	}
+	if !bytes.Equal(received, payload) {
+		t.Fatalf("upstream received truncated or altered body: got %d bytes, want %d bytes", len(received), len(payload))
+	}
+	// Generation bodies are scrubbed in flight, so their length is not known upfront.
+	if gotContentLen != -1 {
+		t.Fatalf("expected chunked upstream request, got Content-Length %d", gotContentLen)
 	}
 }
 
@@ -1249,6 +1309,44 @@ func TestCloudCodeCheckpointerOnlyInBYOMCatalog(t *testing.T) {
 		byomEntry, _, byomCP := parseCatalogCheckpointer(t, models, "byom/custom")
 		if byomCP["max_token_limit"] != "500000" || byomCP["checkpoint_model"] != byomEntry["model"] {
 			t.Fatalf("BYOM checkpointer = %+v, want max_token_limit=500000 and checkpoint_model=%v", byomCP, byomEntry["model"])
+		}
+	}
+}
+
+func TestCatalogAudioMimeTypesMatchTransport(t *testing.T) {
+	all := []string{"audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/webm"}
+	codex := config.ProviderConfig{ID: "chatgpt-sub", Enabled: true, API: "openai-responses", AuthType: "chatgpt-oauth"}
+	audio := []string{"text", "audio"}
+	for _, tc := range []struct {
+		name      string
+		provider  config.ProviderConfig
+		inputs    []string
+		autoRoute string
+		want      int
+	}{
+		{"codex", codex, audio, "", 5},
+		{"chat completions", config.ProviderConfig{ID: "p", API: "openai-compatible"}, audio, "", 2},
+		{"api-key responses", config.ProviderConfig{ID: "p", API: "openai-responses", AuthType: "apiKey"}, audio, "", 0},
+		{"anthropic", config.ProviderConfig{ID: "p", API: "anthropic-messages"}, audio, "", 0},
+		{"reroute to codex", config.ProviderConfig{ID: "p", API: "anthropic-messages"}, []string{"text"}, "chatgpt-sub/hears", 5},
+		{"reroute without audio target", config.ProviderConfig{ID: "p", API: "anthropic-messages"}, []string{"text"}, "missing/model", 0},
+	} {
+		cfg := config.DefaultConfig()
+		target := codex
+		target.Models = []config.ModelConfig{{ID: "hears", Enabled: true, Inputs: audio}}
+		cfg.Providers = []config.ProviderConfig{target}
+		cfg.Routing.MultimodalAutoRoute = tc.autoRoute != ""
+		cfg.Routing.MultimodalModel = tc.autoRoute
+		m := config.ModelConfig{ID: "m", Inputs: tc.inputs}
+		entry := buildCatalogModelEntry("byom/m", "gemini-api://m", tc.provider, m, cfg, "M", 2, nil)
+		mimes := entry["supportedMimeTypes"].(map[string]bool)
+		for i, mime := range all {
+			if mimes[mime] != (i < tc.want) {
+				t.Errorf("%s: %s advertised=%v, want first %d of %v", tc.name, mime, mimes[mime], tc.want, all)
+			}
+		}
+		if !cfg.Routing.MultimodalAutoRoute && mimes["video/mp4"] {
+			t.Errorf("%s: audio-only model must not advertise video/mp4", tc.name)
 		}
 	}
 }

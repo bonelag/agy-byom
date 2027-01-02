@@ -38,7 +38,7 @@ The package has no dependencies and no `postinstall` script; everything happens 
 
 Requires Node.js 18 or newer. Windows arm64 has no published build yet.
 
-Note on Windows 11 Smart App Control: `npx` avoids `irm | iex` / `.ps1` script blocks and verifies `SHA256SUMS.txt`, but it launches the same release `agy-byom.exe`, which is not yet Authenticode-signed. See [Windows troubleshooting](https://github.com/minhdevtry/agy-byom/blob/main/docs/CROSS_PLATFORM.md) for details.
+Note on Windows 11 Smart App Control: `npx` avoids `irm | iex` / `.ps1` script blocks and verifies `SHA256SUMS.txt`, but it launches the same release `agy-byom.exe`, which is not yet Authenticode-signed ([Code signing policy](https://github.com/minhdevtry/agy-byom/blob/main/docs/CODE_SIGNING.md)). See [Windows troubleshooting](https://github.com/minhdevtry/agy-byom/blob/main/docs/CROSS_PLATFORM.md) for details.
 
 To remove the integration, run `agy-byom uninstall`. Review the [removal instructions](https://github.com/minhdevtry/agy-byom/blob/main/PRIVACY.md#installation-and-removal) before removing saved data.
 

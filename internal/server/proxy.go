@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,11 @@ import (
 )
 
 const anthropicVersion = "2023-06-01"
+
+// geminiMaxRequestBytes bounds buffered JSON decoding on the /v1beta/models
+// Gemini proxy route. Oversized bodies are rejected with 413 instead of being
+// silently truncated into invalid JSON.
+var geminiMaxRequestBytes int64 = 256 << 20
 
 func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
@@ -46,10 +52,14 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Read bounded body (32MB max for multimodal image/video uploads)
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+	// Read bounded body without silently truncating oversized payloads.
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, geminiMaxRequestBytes+1))
 	if err != nil {
 		writeGeminiError(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+	if int64(len(rawBody)) > geminiMaxRequestBytes {
+		writeGeminiError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body exceeds %d bytes limit; run /compact or remove large attachments, then retry", geminiMaxRequestBytes))
 		return
 	}
 
@@ -94,6 +104,15 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+
+	// Passthrough forwards fields the bridge does not model; see
+	// CaptureNativeFields. It also decodes snake_case, which routing must see.
+	if slices.ContainsFunc(cfg.Providers, func(p config.ProviderConfig) bool { return p.Enabled && p.API == "gemini-native" }) {
+		if err := protocol.CaptureNativeFields(rawBody, &gReq); err != nil {
+			writeGeminiError(w, http.StatusBadRequest, "invalid Gemini JSON request: "+err.Error())
+			return
+		}
+	}
 
 	sig := protocol.ExtractRequestSignals(&gReq)
 	subagentMode := router.NormalizeSubagentMode(sig.SubagentMode)
@@ -207,6 +226,8 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 				statusCode, ttftMs, usage, callErr = s.executeOpenAITarget(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &attempt.effort, approxIn)
 			case "openai-responses":
 				statusCode, ttftMs, usage, accountID, callErr = s.executeResponsesAttempt(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &attempt, approxIn)
+			case "gemini-native":
+				statusCode, ttftMs, usage, callErr = s.executeGeminiNativeTarget(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &attempt.effort, approxIn)
 			case "kiro":
 				statusCode, ttftMs, usage, callErr = s.executeKiroTarget(r.Context(), w, attemptReq, target, isStream, wantSSE, &attempt.effort, approxIn)
 			default:
@@ -758,6 +779,165 @@ func buildOpenAIChatURL(baseURL string) string {
 		return b + "/chat/completions"
 	}
 	return b + "/v1/chat/completions"
+}
+
+func buildGeminiNativeURL(baseURL, modelID string, stream bool) (string, error) {
+	b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	low := strings.ToLower(b)
+	if !strings.HasSuffix(low, "/v1beta") && !strings.HasSuffix(low, "/v1") {
+		b += "/v1beta"
+	}
+	trimmed := strings.Trim(strings.TrimSpace(modelID), "/")
+	trimmed = strings.TrimPrefix(trimmed, "models/")
+	if trimmed == "" {
+		return "", errors.New("gemini-native model id is empty")
+	}
+	rawSegs := strings.Split(trimmed, "/")
+	escapedSegs := make([]string, 0, len(rawSegs))
+	for _, seg := range rawSegs {
+		if seg == "" {
+			continue
+		}
+		if seg == "." || seg == ".." {
+			return "", fmt.Errorf("invalid model id path segment %q", seg)
+		}
+		escapedSegs = append(escapedSegs, url.PathEscape(seg))
+	}
+	if len(escapedSegs) == 0 {
+		return "", errors.New("gemini-native model id is empty")
+	}
+	action := ":generateContent"
+	if stream {
+		action = ":streamGenerateContent?alt=sse"
+	}
+	return b + "/models/" + strings.Join(escapedSegs, "/") + action, nil
+}
+
+func (s *Server) executeGeminiNativeTarget(
+	ctx context.Context,
+	w http.ResponseWriter,
+	cfg config.Config,
+	gReq *protocol.GeminiRequest,
+	target router.ResolvedTarget,
+	isStream bool,
+	wantSSE bool,
+	actualEffort *string,
+	approxTokens ...int,
+) (int, int64, protocol.UsageSnapshot, error) {
+	var approxInputTokens int
+	if len(approxTokens) > 0 {
+		approxInputTokens = approxTokens[0]
+	}
+	baseURL, err := config.ExpandProviderURL(target.Provider.BaseURL, target.Provider.AccountID)
+	if err != nil {
+		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
+	}
+	endpoint, err := buildGeminiNativeURL(baseURL, target.Model.ID, isStream)
+	if err != nil {
+		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
+	}
+	nReq, err := protocol.GeminiToGeminiNative(gReq, protocol.TranslateOptions{
+		Model:             target.Model,
+		Stream:            isStream,
+		EffortOverride:    target.EffortOverride,
+		ApproxInputTokens: approxInputTokens,
+	})
+	if err != nil {
+		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
+	}
+	if actualEffort != nil && nReq.GenerationConfig != nil && nReq.GenerationConfig.ThinkingConfig != nil {
+		tc := nReq.GenerationConfig.ThinkingConfig
+		if tc.ThinkingLevel != "" {
+			*actualEffort = strings.ToLower(strings.TrimSpace(tc.ThinkingLevel))
+		} else if tc.ThinkingBudget > 0 {
+			*actualEffort = fmt.Sprintf("budget-%d", tc.ThinkingBudget)
+		}
+	}
+	payload, err := json.Marshal(nReq)
+	if err != nil {
+		return http.StatusInternalServerError, 0, protocol.UsageSnapshot{}, err
+	}
+
+	reqStart := time.Now()
+	retries := max(0, cfg.Guardrails.MaxRetries)
+
+	var resp *http.Response
+	var reqErr error
+	for try := 0; try <= retries; try++ {
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		if isStream {
+			httpReq.Header.Set("Accept", "text/event-stream")
+		}
+		applyProviderAuth(httpReq, target.Provider)
+
+		resp, reqErr = s.httpClient.Do(httpReq)
+		if reqErr == nil && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+			break
+		}
+		if resp != nil && (reqErr != nil || try < retries) {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			resp = nil
+		}
+		if try < retries {
+			select {
+			case <-ctx.Done():
+				return upstreamContextStatus(ctx.Err()), 0, protocol.UsageSnapshot{}, ctx.Err()
+			case <-time.After(time.Duration(250*(try+1)) * time.Millisecond):
+			}
+		}
+	}
+	if reqErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return upstreamContextStatus(ctxErr), 0, protocol.UsageSnapshot{}, ctxErr
+		}
+		return http.StatusBadGateway, 0, protocol.UsageSnapshot{}, fmt.Errorf("upstream network error (%s): %w", target.Provider.ID, reqErr)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		return resp.StatusCode, 0, protocol.UsageSnapshot{}, fmt.Errorf("upstream %s HTTP %d: %s", target.Provider.ID, resp.StatusCode, parseUpstreamErrorMessage(string(errBody)))
+	}
+
+	if !isStream {
+		ttft := time.Since(reqStart).Milliseconds()
+		rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		if err != nil {
+			return http.StatusBadGateway, ttft, protocol.UsageSnapshot{}, fmt.Errorf("read gemini unary response: %w", err)
+		}
+		gResp, usage, err := protocol.GeminiNativeUnaryToGemini(rawBody, target.Ref)
+		if err != nil {
+			return geminiNativeErrorStatus(err), ttft, usage, err
+		}
+		w.Header().Set("X-BYOM-Provider", target.Provider.ID)
+		w.Header().Set("X-BYOM-Model", target.Model.ID)
+		w.Header().Set("X-BYOM-Route", target.Reason)
+		writeJSON(w, http.StatusOK, gResp)
+		return http.StatusOK, ttft, usage, nil
+	}
+
+	status, ttft, usage, err := s.writeGeminiStreamResponse(w, reqStart, wantSSE, target, func(emit func(*protocol.GeminiResponse) error) (protocol.UsageSnapshot, error) {
+		return protocol.StreamGeminiNativeChunks(resp.Body, target.Ref, emit)
+	})
+	if err != nil && !errors.Is(err, errStreamCommitted) {
+		status = geminiNativeErrorStatus(err)
+	}
+	return status, ttft, usage, err
+}
+
+func geminiNativeErrorStatus(err error) int {
+	var upstream *protocol.GeminiUpstreamError
+	// An HTTP 200 body carrying a 400 is still a request-level rejection, so it
+	// must reach the ADR 0003 cap as one.
+	if errors.As(err, &upstream) && (upstream.Code == http.StatusBadRequest || upstream.Code == 0 && upstream.Status == "INVALID_ARGUMENT") {
+		return http.StatusBadRequest
+	}
+	return http.StatusBadGateway
 }
 
 func (s *Server) executeOpenAITarget(
@@ -1376,7 +1556,11 @@ func applyProviderAuth(req *http.Request, p config.ProviderConfig) {
 		case "none":
 			// no auth header
 		default:
-			req.Header.Set("x-api-key", key)
+			if p.API == "gemini-native" {
+				req.Header.Set("x-goog-api-key", key)
+			} else {
+				req.Header.Set("x-api-key", key)
+			}
 		}
 	}
 }
@@ -1512,7 +1696,7 @@ func (s *Server) handleGeminiUpstreamPassthrough(w http.ResponseWriter, r *http.
 func writeGeminiError(w http.ResponseWriter, code int, msg string) {
 	status := "INTERNAL"
 	switch code {
-	case http.StatusBadRequest:
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
 		status = "INVALID_ARGUMENT"
 	case http.StatusUnauthorized, http.StatusForbidden:
 		status = "PERMISSION_DENIED"

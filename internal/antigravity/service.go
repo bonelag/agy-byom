@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"agy-byom/internal/config"
+	"agy-byom/internal/termux"
 )
 
 // launchAgentLabel is the LaunchAgent label used by agy-byom.
@@ -64,6 +65,49 @@ func removeLegacyWindowsStartupVBS() {
 	_ = os.Remove(vbsPath)
 }
 
+func hasLegacyWindowsStartupVBS() bool {
+	vbsPath := legacyWindowsStartupVBSPath()
+	if vbsPath == "" {
+		return false
+	}
+	_, err := os.Stat(vbsPath)
+	return err == nil
+}
+
+// MigrateLegacyAutostart moves a Windows autostart made by v1.5.13 and earlier
+// (Startup\agy-byom.vbs) to the HKCU Run key, pointing at binaryPath. It starts
+// nothing; RestartService does that. Without the .vbs, or with a Run value
+// already present, it changes nothing.
+func MigrateLegacyAutostart(binaryPath string) error {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	return migrateLegacyWindowsStartup(binaryPath)
+}
+
+func migrateLegacyWindowsStartup(binaryPath string) error {
+	if !hasLegacyWindowsStartupVBS() {
+		return nil
+	}
+	current, err := readWindowsRunKey()
+	if err != nil || strings.TrimSpace(current) != "" {
+		return err
+	}
+	absBin, err := filepath.Abs(binaryPath)
+	if err != nil {
+		return err
+	}
+	cmdLine, _, err := buildWindowsRunCommand(absBin)
+	if err != nil {
+		return err
+	}
+	if err := writeWindowsRunKey(cmdLine); err != nil {
+		return fmt.Errorf("write HKCU\\%s\\%s: %w", windowsRunKeyPath, windowsRunValueName, err)
+	}
+	removeLegacyWindowsStartupVBS()
+	return nil
+}
+
 // Test seams for Windows autostart and process management.
 var (
 	writeWindowsRunKey        = writeWindowsRunKeyPlatform
@@ -72,6 +116,15 @@ var (
 	stopWindowsServeProcesses = stopWindowsServeProcessesPlatform
 	startHiddenServiceCmd     = startHiddenServiceCmdPlatform
 )
+
+// serviceOS is the OS whose service manager applies. Termux has none, although
+// it may run a linux build.
+func serviceOS() string {
+	if termux.Active() {
+		return "termux"
+	}
+	return runtime.GOOS
+}
 
 // InstallService installs agy-byom as a user-level background daemon on
 // Linux/macOS. On Windows it removes any legacy login/boot autostart entries
@@ -89,7 +142,9 @@ func InstallService(binaryPath string) (string, error) {
 		return "", err
 	}
 
-	switch runtime.GOOS {
+	switch serviceOS() {
+	case "termux":
+		return "No background service on Termux (it has no systemd): run `agy-byom serve` in its own session", nil
 	case "linux":
 		return installSystemdUser(absBin)
 	case "darwin":
@@ -106,7 +161,9 @@ func UninstallService() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	switch runtime.GOOS {
+	switch serviceOS() {
+	case "termux":
+		return "No background service on Termux: stop a running `agy-byom serve` yourself", nil
 	case "linux":
 		unitPath := filepath.Join(home, ".config", "systemd", "user", "agy-byom.service")
 		return uninstallSystemdUser(unitPath)
@@ -130,7 +187,7 @@ var startServiceCmd = func(name string, args ...string) error {
 // ServiceInstalled reports whether an agy-byom user-level background service
 // is configured for the current OS.
 func ServiceInstalled() bool {
-	return serviceInstalledForOS(runtime.GOOS)
+	return serviceInstalledForOS(serviceOS())
 }
 
 func serviceInstalledForOS(goos string) bool {
@@ -151,7 +208,10 @@ func serviceInstalledForOS(goos string) bool {
 		return err == nil
 	case "windows":
 		val, err := readWindowsRunKey()
-		return err == nil && strings.TrimSpace(val) != ""
+		if err == nil && strings.TrimSpace(val) != "" {
+			return true
+		}
+		return hasLegacyWindowsStartupVBS()
 	default:
 		return false
 	}
@@ -160,7 +220,7 @@ func serviceInstalledForOS(goos string) bool {
 // RestartService restarts an installed agy-byom user-level background service
 // for the current OS. When no service is installed, it returns (false, nil).
 func RestartService() (bool, error) {
-	return restartServiceForOS(runtime.GOOS)
+	return restartServiceForOS(serviceOS())
 }
 
 func restartServiceForOS(goos string) (bool, error) {
